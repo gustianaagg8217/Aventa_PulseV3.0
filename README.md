@@ -679,3 +679,174 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
   atribut tersebut di tahap ini.
 - Pengujian hanya memakai mock/simulasi lokal; MT5 demo/live, kalender API live,
   order, dan perilaku broker tidak diuji.
+
+## AVENTA PULSE 3.0 - Audit Arsitektur 12 Engine
+
+> PHASE 0 untuk spesifikasi arsitektur lanjutan selesai. Audit ini hanya
+> memperbarui dokumentasi; source code belum diubah. Delapan sistem intelligence
+> dari revisi sebelumnya tetap dipertahankan. Rencana PHASE 1-10 di bawah
+> menunggu persetujuan sebelum implementasi.
+
+### 1. Arsitektur proyek saat ini
+
+- `aventa_pulse.py` memuat konfigurasi, loop trading MT5, koordinasi posisi,
+  pemeriksaan risiko, jalur order, proteksi transaksi, serta publikasi state.
+- `engines/master_coordinator.py` menghubungkan momentum, market, entry, exit,
+  risk, news, dan analytics; orchestration siklus trading masih banyak berada
+  di `aventa_pulse.py`.
+- `engines/` berisi engine momentum, market intelligence, adaptive entry,
+  intelligent exit, risk management, news intelligence, performance analytics,
+  serta helper indikator dan path.
+- `aventa_pulse_gui.py` menyediakan dashboard dan kontrol konfigurasi.
+  `backtest_tuner.py` menyediakan backtest tick dan pencarian parameter.
+- SQLite menyimpan analytics dan konteks risiko/performa. `tests/` berisi unit
+  test dan tes mock MT5.
+
+### 2. Status 12 engine target
+
+| Engine target | Status hasil audit |
+|---|---|
+| 01 Tick Momentum | Tersedia sebagai `TickMomentumEngine` dengan arah, kekuatan, confidence, akselerasi, dan exhaustion. |
+| 02 Market Intelligence | Tersedia untuk ADX, EMA, ATR, volatilitas, tren, dan reversal warning. |
+| 03 Market Regime | Tersedia sebagai fungsi di `MarketIntelligenceEngine`, belum menjadi engine terpisah. |
+| 04 Adaptive Entry | Tersedia dengan scoring dan veto; belum mencakup MTF dan selector strategi penuh. |
+| 05 Multi-Timeframe | Belum tersedia. Konfigurasi memilih satu timeframe ATR, bukan analisis M1/M5/M15 yang tersinkron. |
+| 06 False Breakout | Tersedia dalam bentuk dasar berbasis swing/range dan confidence; belum merupakan engine independen dengan validasi breakout lanjutan. |
+| 07 Liquidity Intelligence | Belum tersedia sebagai deteksi equal-high/low, liquidity pool, atau sweep terkonfirmasi. |
+| 08 Intelligent Exit | Tersedia untuk SL/TP awal, break-even, trailing, exit kondisi/waktu, partial close, dan proteksi posisi. |
+| 09 Dynamic Risk | Tersedia untuk sizing, limit loss/drawdown/margin, cooldown, dan risiko sampai SL; exposure masih terbatas pada konfigurasi/simbol yang dikelola. |
+| 10 Execution Intelligence | Parsial dan tertanam di core: validasi order, slippage/latency, filling/stops, requote terbatas, dan guard status ambigu. Belum berupa engine dengan catatan eksekusi terstruktur yang lengkap. |
+| 11 News Intelligence | Tersedia sebagai engine kalender dengan cache, status unavailable, dan filter opsional. |
+| 12 Performance Learning | Parsial: analytics dan rekomendasi manual tersedia; tuner memisahkan training/out-of-sample, tetapi tidak ada rolling learning, versioning/rollback optimasi, atau perubahan parameter otomatis. |
+
+### 3. Subsystem yang dapat digunakan kembali
+
+- Market Intelligence sudah menggabungkan regime, spread intelligence, false
+  breakout, indikator, dan struktur swing dasar.
+- Adaptive Entry menyediakan skor, status WAIT/REJECT, alasan tahapan,
+  validasi momentum, serta pemeriksaan extension harga.
+- Risk, Exit, News, dan Performance Analytics telah memiliki kontrak domain
+  masing-masing, konfigurasi, serta tes.
+- `send()` menangani validasi deal, hasil ambigu, retry terbatas untuk requote
+  dengan harga baru, dan guard transaksi; pengelolaan stop tetap memiliki
+  validasi broker tersendiri.
+- Backtest tuner sudah memiliki pemisahan training dan out-of-sample. Analytics
+  SQLite menyimpan konteks trade, hasil, drawdown, dan metrik per kelompok.
+
+### 4. Fungsi yang perlu ditambahkan atau diperluas
+
+- Pipeline market data bersama: cache tick/candle/indikator, validator
+  kesegaran, sinkronisasi timeframe, dan pengelolaan histori.
+- Kontrak hasil engine konsisten dengan status, result, confidence, reason,
+  timestamp, dan penanganan UNKNOWN.
+- Analisis struktur HH/HL/LH/LL, BOS/CHoCH, support/resistance berbasis ATR,
+  serta liquidity pool/sweep dengan konfirmasi.
+- Multi-timeframe M1/M5/M15 dan Strategy Selector dengan satu strategi terpilih.
+- Anomaly Detection lintas data, pasar, koneksi, dan eksekusi.
+- Correlation/directional/currency exposure untuk kesiapan multi-simbol di
+  bawah veto Risk Engine.
+- Execution Intelligence terpusat dengan rekam sinyal, request, respons,
+  harga, slippage, retcode, dan verifikasi status.
+- Learning yang mengukur performa sebelum/sesudah optimasi, memakai validasi
+  dan walk-forward, menyimpan versi/rollback, serta tetap meminta persetujuan
+  sebelum perubahan parameter live.
+
+### 5. Komunikasi antar-engine saat ini
+
+`MasterEngineCoordinator` menerima tick momentum, menganalisis market/spread,
+meneruskan keputusan ke Adaptive Entry, dan mengekspos evaluasi Exit, Risk,
+News, serta Analytics. Loop core mengelola urutan aktual: posisi dikelola
+sebelum entry, risiko diperiksa kembali sebelum order, keputusan dikirim melalui
+`execute_entry`, lalu hasil dicatat ke analytics dan dibagikan ke GUI melalui
+shared state thread-safe. Hasil engine berupa dataclass/decision khusus, tetapi
+belum ada satu envelope umum yang menjamin timestamp dan status bagi semua
+engine; koordinasi final dan sebagian gate masih berada di core.
+
+### 6. Potensi duplikasi
+
+- Regime, spread, false breakout, dan struktur swing sudah berada dalam
+  `MarketIntelligenceEngine`; perluas atau bagi tanggung jawab dengan kontrak
+  yang jelas, jangan membuat kalkulasi kedua.
+- Spread dan validasi entry juga menjadi gate di loop core. Pemindahan tanggung
+  jawab harus mempertahankan satu hasil final, bukan mengulang ambang berbeda.
+- Hybrid SCALP/TREND sudah memilih profil terbatas; jangan menduplikasi menjadi
+  selector kedua sebelum menetapkan satu pemilik keputusan.
+- Risk checks sebelum entry dan validasi margin/order memakai snapshot berbeda
+  untuk tujuan berbeda; pertahankan pemeriksaan final sebelum pengiriman tanpa
+  menggandakan limit yang sama.
+- Analytics historis dan hasil tuner adalah dua sumber evaluasi yang berbeda;
+  jangan mencampur trade aktual dengan simulasi.
+
+### 7. Potensi konflik
+
+- Sinyal M1 dapat bertentangan dengan trend/struktur M5 atau M15; kebijakan
+  WAIT/REJECT harus tunggal dan eksplisit.
+- Strategy Selector, Hybrid SCALP/TREND, regime, dan entry scoring dapat
+  menghasilkan strategi/arah berbeda.
+- Risk dan anomaly harus memiliki veto yang jelas; anomali tidak boleh menutup
+  posisi otomatis hanya karena entry baru dihentikan.
+- Retry dan order ambigu berisiko membuat order duplikat; verifikasi posisi
+  aktual serta execution guard yang ada wajib dipertahankan.
+- Engine baru tidak boleh menghambat loop tick atau memakai data kosong/stale
+  seolah normal.
+
+### 8. Risiko terhadap trading engine lama
+
+- Perubahan format konfigurasi harus mempertahankan default aman dan pembacaan
+  JSON lama; perubahan database harus bermigrasi tanpa menghilangkan histori.
+- Jangan mengubah izin live, parameter trading, atau perilaku posisi terbuka
+  secara otomatis. Jangan memperlebar SL, memakai martingale/recovery lot, atau
+  mengelola posisi manual/EA lain.
+- Pertahankan urutan pengelolaan posisi, veto risiko final, proteksi magic/
+  symbol, guard order ambigu, dan fail-closed saat data wajib tidak tersedia.
+- Backtest tidak mereproduksi seluruh kondisi broker, gap, latency, slippage,
+  swap, dan konversi mata uang. Profitabilitas belum terbukti dari tes lokal.
+
+### 9. Rencana implementasi yang diusulkan
+
+| Phase | Cakupan |
+|---|---|
+| 0 | Audit arsitektur - selesai; menunggu persetujuan rencana. |
+| 1 | Pipeline data, validasi freshness, cache, kontrak hasil, dan sinkronisasi timeframe. |
+| 2 | Perluas market intelligence: regime, struktur, liquidity, dan anomaly. |
+| 3 | Multi-timeframe, selector strategi, false-breakout, dan adaptive entry. |
+| 4 | Exit/risk, termasuk correlation exposure dengan fail-closed pada data tidak cukup. |
+| 5 | Satukan jalur eksekusi tanpa menghilangkan guard atau perilaku order lama. |
+| 6 | Pertahankan News Engine; integrasikan status dan kebijakan data unavailable. |
+| 7 | Performance learning terkendali: validasi/walk-forward, bukti statistik, versi dan rollback; tanpa auto-update parameter live. |
+| 8 | Integrasi seluruh keputusan/veto melalui Central Decision Engine dan satu hasil final. |
+| 9 | Perluas dashboard dari 8 kartu status menjadi 12 engine beserta result, confidence, waktu update, dan reason. |
+| 10 | Unit, integration, architecture, mock MT5, backtest, walk-forward, out-of-sample, fault/performance, dan forward test demo; dokumentasikan batasan. |
+
+### 10. Rekomendasi struktur folder
+
+Pertahankan modul lama dan lakukan ekstraksi bertahap agar import/config lama
+tetap kompatibel. Kandidat penambahan:
+
+```text
+engines/
+  contracts.py
+  market_structure.py
+  liquidity_intelligence_engine.py
+  multi_timeframe_engine.py
+  strategy_selector.py
+  anomaly_detection_engine.py
+  execution_intelligence_engine.py
+  data_pipeline/
+    tick_data_manager.py
+    candle_data_manager.py
+    indicator_cache.py
+    timeframe_synchronizer.py
+    market_data_validator.py
+    historical_data_manager.py
+  master_coordinator.py
+tests/
+  unit/
+  integration/
+  architecture/
+```
+
+`market_structure.py` dan `strategy_selector.py` sebaiknya menjadi subsystem
+yang dipanggil engine pemilik, bukan duplikasi engine keputusan. Pertahankan
+`master_coordinator.py` sebagai façade kompatibel selama migrasi; modul core
+MT5 hanya dipisah bila satu jalur eksekusi dan pengelolaan posisi tetap terjaga.
