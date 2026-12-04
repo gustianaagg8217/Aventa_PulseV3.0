@@ -590,11 +590,11 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
   terarah: **4 tes lulus**.
 - Compile Python dan pemeriksaan syntax Pylance untuk file yang berubah berhasil;
   modul analytics tidak memiliki diagnostik Pylance.
-- Suite penuh menjalankan 109 tes dan saat ini mencatat 44 error pada API baseline
-  yang belum tersedia, termasuk `PositionATRRegistry.bind_account`,
+- Validasi pada PHASE 6 menjalankan 109 tes dan menemukan 44 error akibat API
+  baseline yang belum tersedia, termasuk `PositionATRRegistry.bind_account`,
   `PerformanceAnalyticsEngine.realized_daily_loss_since`,
-  `aventa_pulse.ENTRY_ORDER_LATENCIES`, dan `PositionRisk`. Tes PHASE 6 yang
-  terarah lulus; error suite penuh perlu ditangani terpisah dari implementasi ini.
+  `aventa_pulse.ENTRY_ORDER_LATENCIES`, dan `PositionRisk`. Gap tersebut
+  ditangani pada PHASE 8 di bawah.
 - Tidak ada order broker live yang dijalankan selama implementasi atau tes.
 
 ## Revisi 1 — PHASE 7 selesai
@@ -629,3 +629,53 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
   lama pada penggunaan `subprocess` di GUI dan atribut MetaTrader5 di core
   masih ada; tidak ada perubahan terkait diagnostik tersebut.
 - Tidak ada pengujian visual interaktif atau order broker live dalam tahap ini.
+
+## Revisi 1 — PHASE 8 selesai
+
+> Status: API yang hilang dari baseline dilengkapi dan validasi lokal final
+> lulus. Tidak ada koneksi atau order broker live yang dijalankan.
+
+### Perbaikan final
+
+- `engines/intelligent_exit_engine.py`
+  - Registry posisi kini mengikat data ke identitas login/server akun dan
+    menyimpan konteks profil, SL/TP awal, volume, magic, symbol, dan risiko
+    moneter awal. Pemulihan memakai identifier posisi yang stabil; format JSON
+    lama yang memuat ATR tetap didukung.
+- `engines/risk_management_engine.py` dan `aventa_pulse.py`
+  - Menambahkan `PositionRisk`, agregasi floating loss gross per profil,
+    fallback batas profil ke total risiko SL awal, batas emergency global,
+    daftar posisi yang terkena limit, serta alasan halt global yang terpisah.
+  - Risiko awal posisi disimpan dari konversi `order_calc_profit` MT5 dan
+    disesuaikan terhadap volume posisi saat ini. Risiko posisi yang tidak
+    tersedia memblokir entry serta memicu upaya penutupan fail-safe. Penutupan
+    karena batas floating mengikuti daftar posisi terkena limit dan opsi tutup
+    yang dikonfigurasi.
+- `aventa_pulse.py` dan `aventa_pulse_gui.py`
+  - Menambahkan batas floating SCALP/TREND, batas emergency global, dan
+    `hybrid_sl_atr_multiplier` (nilai `0` mewarisi multiplier SL SCALP).
+  - Latensi order tersimpan dalam rolling window terpisah untuk entry/close;
+    peringatan menampilkan rata-rata dan maksimum. Entry baru ditahan selama
+    jeda setelah order lambat.
+  - Logging mode akun tetap menunjukkan mode broker dan status izin REAL,
+    termasuk saat akun live ditolak. Penanganan SL frozen/posisi sudah tertutup
+    dan tidak tersedianya API histori deal dibuat terverifikasi tanpa exception
+    yang tidak tertangani.
+- `engines/performance_analytics_engine.py`
+  - Menambahkan kalkulasi realized daily loss bersih berdasarkan profit,
+    komisi, swap, dan fee, terfilter akun/server/magic/symbol serta waktu.
+
+### Hasil validasi PHASE 8
+
+- `python -m compileall -q aventa_pulse.py aventa_pulse_gui.py engines`
+  berhasil.
+- Suite penuh: **122 tes lulus**.
+- Seluruh 94 field `Config` memiliki kontrol konfigurasi GUI.
+- Pemeriksaan signature Pylance menyatakan call site `evaluate_portfolio` dan
+  `PositionATRRegistry.register_open` kompatibel.
+- Diagnostik Pylance pada modul risk, exit, dan analytics bersih. `aventa_pulse.py`
+  masih menampilkan peringatan lama bahwa stub MetaTrader5 tidak mengenali
+  beberapa atribut runtime; tidak ada transaksi broker live untuk memverifikasi
+  atribut tersebut di tahap ini.
+- Pengujian hanya memakai mock/simulasi lokal; MT5 demo/live, kalender API live,
+  order, dan perilaku broker tidak diuji.

@@ -22,13 +22,34 @@ class PositionATRRegistry:
     def __init__(self, path: Path):
         self.path = path
         self._position_atr: Dict[int, float] = {}
+        self._position_contexts: Dict[int, dict] = {}
         self._pending: List[dict] = []
         self._partial_close_handled: set[int] = set()
+        self._account_identity = None
+        self._stored_account_identity = None
         self._load()
 
     @staticmethod
     def _position_key(position) -> int:
         return int(getattr(position, "identifier", 0) or position.ticket)
+
+    def bind_account(self, login: int, server: str) -> None:
+        identity = {"login": int(login), "server": str(server)}
+        if self._stored_account_identity != identity:
+            self._position_atr.clear()
+            self._position_contexts.clear()
+            self._pending.clear()
+            self._partial_close_handled.clear()
+        self._account_identity = identity
+        self._stored_account_identity = identity
+        self._save()
+
+    def context_for(self, position) -> Optional[dict]:
+        for key in (int(position.ticket), self._position_key(position)):
+            context = self._position_contexts.get(key)
+            if context is not None:
+                return dict(context)
+        return None
 
     def partial_close_handled(self, position) -> bool:
         return self._position_key(position) in self._partial_close_handled
@@ -38,17 +59,42 @@ class PositionATRRegistry:
         self._save()
 
     def register_open(self, result, side: str, atr: float, price: float,
-                      time_msc: int) -> None:
+                      time_msc: int, profile: str = "SCALP",
+                      initial_sl: Optional[float] = None,
+                      initial_tp: Optional[float] = None,
+                      volume: Optional[float] = None,
+                      initial_risk: Optional[float] = None,
+                      magic: Optional[int] = None,
+                      symbol: Optional[str] = None) -> None:
         order_id = int(getattr(result, "order", 0) or 0)
         if (side not in ("BUY", "SELL") or not math.isfinite(atr) or atr <= 0
-                or not math.isfinite(price) or price <= 0):
+                or not math.isfinite(price) or price <= 0
+                or profile not in ("SCALP", "TREND")):
             raise ValueError("Konteks posisi baru tidak valid")
+        context = {
+            "profile": profile,
+            "entry_price": float(price),
+            "entry_time_msc": int(time_msc),
+        }
+        for name, value in (
+                ("initial_sl", initial_sl), ("initial_tp", initial_tp),
+                ("volume", volume), ("initial_risk", initial_risk)):
+            if value is not None:
+                if (isinstance(value, bool) or not isinstance(value, (int, float))
+                        or not math.isfinite(value) or value <= 0):
+                    raise ValueError(f"{name} posisi baru tidak valid")
+                context[name] = float(value)
+        if magic is not None:
+            context["magic"] = int(magic)
+        if symbol is not None:
+            context["symbol"] = str(symbol)
         self._pending.append({
             "order_id": order_id,
             "side": side,
             "atr": atr,
             "price": price,
             "time_msc": int(time_msc),
+            "context": context,
         })
         self._save()
 
@@ -62,12 +108,22 @@ class PositionATRRegistry:
         changed = False
         for position in positions:
             ticket = int(position.ticket)
+            stable_key = self._position_key(position)
+            if ticket not in self._position_atr and stable_key in self._position_atr:
+                self._position_atr[ticket] = self._position_atr.pop(stable_key)
+                changed = True
+            if (ticket not in self._position_contexts
+                    and stable_key in self._position_contexts):
+                self._position_contexts[ticket] = self._position_contexts.pop(
+                    stable_key
+                )
+                changed = True
             if ticket in self._position_atr:
                 continue
             side = side_of(position)
             order_ids = {
                 ticket,
-                int(getattr(position, "identifier", 0) or 0),
+                stable_key,
             }
             matches = []
             for index, pending in enumerate(self._pending):
@@ -84,6 +140,11 @@ class PositionATRRegistry:
                 _, index = min(matches)
                 pending = self._pending.pop(index)
                 self._position_atr[ticket] = pending["atr"]
+                self._position_contexts[ticket] = pending.get("context", {
+                    "profile": "SCALP",
+                    "entry_price": pending["price"],
+                    "entry_time_msc": pending["time_msc"],
+                })
                 changed = True
             elif (ticket not in protected_tickets and current_atr is not None
                   and math.isfinite(current_atr) and current_atr > 0):
@@ -98,6 +159,11 @@ class PositionATRRegistry:
         if stale:
             for ticket in stale:
                 del self._position_atr[ticket]
+            changed = True
+        stale_contexts = set(self._position_contexts) - active_tickets
+        if stale_contexts:
+            for ticket in stale_contexts:
+                del self._position_contexts[ticket]
             changed = True
         stale_partial = self._partial_close_handled - active_position_keys
         if stale_partial:
@@ -133,15 +199,30 @@ class PositionATRRegistry:
             return
         try:
             contexts = data.get("positions", {})
+            position_contexts = data.get("position_contexts", {})
             pending = data.get("pending", [])
             partial_close_handled = data.get("partial_close_handled", [])
-            if (not isinstance(contexts, dict) or not isinstance(pending, list)
+            account = data.get("account")
+            if (not isinstance(contexts, dict)
+                    or not isinstance(position_contexts, dict)
+                    or not isinstance(pending, list)
                     or not isinstance(partial_close_handled, list)):
                 raise ValueError("format konteks posisi tidak valid")
+            if account is not None:
+                if (not isinstance(account, dict)
+                        or "login" not in account or "server" not in account):
+                    raise ValueError("identitas akun posisi tidak valid")
+                self._stored_account_identity = {
+                    "login": int(account["login"]),
+                    "server": str(account["server"]),
+                }
             for ticket, atr in contexts.items():
                 value = float(atr)
                 if value > 0 and math.isfinite(value):
                     self._position_atr[int(ticket)] = value
+            for ticket, context in position_contexts.items():
+                if isinstance(context, dict):
+                    self._position_contexts[int(ticket)] = dict(context)
             for event in pending:
                 if not isinstance(event, dict):
                     log.warning("Konteks pending posisi ATR tidak valid; diabaikan")
@@ -153,6 +234,7 @@ class PositionATRRegistry:
                         "atr": float(event["atr"]),
                         "price": float(event["price"]),
                         "time_msc": int(event["time_msc"]),
+                        "context": dict(event.get("context", {})),
                     }
                 except (KeyError, TypeError, ValueError, OverflowError):
                     log.warning("Konteks pending posisi ATR tidak valid; diabaikan")
@@ -175,14 +257,18 @@ class PositionATRRegistry:
                     self._partial_close_handled.add(value)
         except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             self._position_atr.clear()
+            self._position_contexts.clear()
             self._pending.clear()
             self._partial_close_handled.clear()
+            self._stored_account_identity = None
             log.warning("Konteks posisi ATR diabaikan: %s", exc)
 
     def _save(self) -> None:
         try:
             self.path.write_text(json.dumps({
+                "account": self._account_identity,
                 "positions": self._position_atr,
+                "position_contexts": self._position_contexts,
                 "pending": self._pending,
                 "partial_close_handled": sorted(self._partial_close_handled),
             }, indent=2), encoding="utf-8")

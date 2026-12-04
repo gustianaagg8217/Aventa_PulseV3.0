@@ -37,7 +37,7 @@ from engines.intelligent_exit_engine import (
     IntelligentExitEngine,
     PositionATRRegistry,
 )
-from engines.risk_management_engine import StopRisk
+from engines.risk_management_engine import PositionRisk, StopRisk
 from engines.tick_momentum_engine import TickMomentumEngine
 
 APP_DIR = Path(__file__).resolve().parent
@@ -115,6 +115,7 @@ class Config:
     max_entry_slippage_atr: float = 0.75  # tutup segera bila harga isi menyimpang > x ATR dari sinyal; 0 = off
     hybrid_enabled: bool = False    # mode Hybrid: profil TREND di tren kuat, SCALP di lainnya
     hybrid_min_adx: float = 25.0    # ADX minimum untuk profil TREND
+    hybrid_sl_atr_multiplier: float = 0.0  # 0 = warisi SL profil SCALP
     hybrid_tp_atr_multiplier: float = 3.5   # TP profil TREND (x ATR)
     hybrid_max_hold_sec: int = 300  # hold maksimum profil TREND
     hybrid_be_atr_multiplier: float = 1.2
@@ -129,7 +130,10 @@ class Config:
     max_trades_per_hour: int = 120  # batas entry dalam satu jam
     max_daily_loss: float = 50.0    # equity seluruh akun, dalam mata uang akun
     close_positions_on_daily_loss: bool = False
-    max_floating_loss: float = 0.0  # 0 = nonaktif; posisi Aventa terkelola
+    max_floating_loss: float = 0.0  # fallback legacy untuk emergency global
+    scalp_max_floating_loss: float = 0.0
+    trend_max_floating_loss: float = 0.0
+    global_emergency_floating_loss: float = 0.0
     close_positions_on_floating_loss: bool = False
     max_drawdown_pct: float = 0.0    # 0 = nonaktif
     close_positions_on_drawdown: bool = False
@@ -429,14 +433,18 @@ def connect():
         error = mt5.last_error()
         mt5.shutdown()
         raise RuntimeError(f"Data akun MT5 tidak tersedia: {error}")
+    mode_name = ("REAL" if acc.trade_mode == getattr(
+        mt5, "ACCOUNT_TRADE_MODE_REAL", None) else "DEMO")
+    log.info(
+        "Broker trade_mode=%s app_allow_live_trading=%s",
+        mode_name, CFG.allow_live_trading,
+    )
     if not _account_mode_allowed(acc):
         mt5.shutdown()
         raise PermissionError(
             "Mode akun tidak diizinkan. Akun REAL memerlukan opsi "
             "'Izinkan akun REAL' di pengaturan."
         )
-    mode_name = ("REAL" if acc.trade_mode == getattr(
-        mt5, "ACCOUNT_TRADE_MODE_REAL", None) else "DEMO")
     log.info("Terhubung | mode=%s akun=%s server=%s balance=%.2f equity=%.2f",
              mode_name, acc.login, acc.server, acc.balance, acc.equity)
     return acc
@@ -539,6 +547,33 @@ def calc_lot(info, sl_dist_price: float, entry_price=None, sl_price=None,
     if volume * loss_per_lot > risk_money * (1.0 + 1e-12):
         raise ValueError("Lot hasil normalisasi melampaui anggaran risiko; order ditolak")
     return volume
+
+
+def _estimate_monetary_risk(side: str, symbol: str, volume: float,
+                            entry_price: float, stop_loss: float):
+    if side not in ("BUY", "SELL"):
+        raise ValueError("Arah posisi untuk estimasi risiko tidak valid")
+    values = (volume, entry_price, stop_loss)
+    if any(isinstance(value, bool)
+           or not isinstance(value, (int, float))
+           or not math.isfinite(value) or value <= 0
+           for value in values):
+        raise ValueError("Volume atau harga untuk estimasi risiko tidak valid")
+    order_type = (
+        getattr(mt5, "ORDER_TYPE_BUY", None) if side == "BUY"
+        else getattr(mt5, "ORDER_TYPE_SELL", None)
+    )
+    profit_calculator = getattr(mt5, "order_calc_profit", None)
+    if order_type is None or not callable(profit_calculator):
+        return None
+    result = profit_calculator(
+        order_type, symbol, volume, entry_price, stop_loss
+    )
+    if (not isinstance(result, (int, float))
+            or isinstance(result, bool) or not math.isfinite(result)
+            or result >= 0):
+        return None
+    return abs(float(result))
 
 
 class MT5DataUnavailable(RuntimeError):
@@ -777,6 +812,11 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value) or value <= 0):
             raise ValueError(f"{label} harus angka > 0")
+    if (isinstance(settings.hybrid_sl_atr_multiplier, bool)
+            or not isinstance(settings.hybrid_sl_atr_multiplier, (int, float))
+            or not math.isfinite(settings.hybrid_sl_atr_multiplier)
+            or settings.hybrid_sl_atr_multiplier < 0):
+        raise ValueError("SL profil TREND harus angka >= 0 (0 = mengikuti SCALP)")
     for label, value in (
             ("Hold maksimum profil TREND (dtk)", settings.hybrid_max_hold_sec),
             ("Posisi TREND maksimum", settings.hybrid_max_trend_positions)):
@@ -801,6 +841,14 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
             or not math.isfinite(settings.max_portfolio_risk_pct)
             or not 0 <= settings.max_portfolio_risk_pct <= 100):
         raise ValueError("Pengaturan perlindungan risiko tidak valid")
+    for label, value in (
+            ("Batas floating loss SCALP", settings.scalp_max_floating_loss),
+            ("Batas floating loss TREND", settings.trend_max_floating_loss),
+            ("Batas global emergency floating loss",
+             settings.global_emergency_floating_loss)):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            raise ValueError(f"{label} harus angka >= 0")
     if (isinstance(settings.consecutive_loss_limit, bool)
             or not isinstance(settings.consecutive_loss_limit, int)
             or settings.consecutive_loss_limit < 0
@@ -905,11 +953,14 @@ def _normalize_price(price: float, info, round_up: bool) -> float:
 
 
 def _entry_levels(side: str, price: float, info, tick, atr_value: float,
-                  tp_multiplier=None):
+                  tp_multiplier=None, sl_multiplier=None):
     spread = tick.ask - tick.bid
     stop_gap = max(info.trade_stops_level * info.point, info.trade_tick_size)
     min_distance = spread + stop_gap
-    sl_distance = max(atr_value * CFG.sl_atr_multiplier, min_distance)
+    effective_sl_multiplier = (
+        CFG.sl_atr_multiplier if sl_multiplier is None else sl_multiplier
+    )
+    sl_distance = max(atr_value * effective_sl_multiplier, min_distance)
     tp_distance = max(
         atr_value * (CFG.tp_atr_multiplier if tp_multiplier is None
                      else tp_multiplier),
@@ -957,20 +1008,32 @@ def parse_blocked_conditions(text) -> set:
 # --- Pengaman latensi eksekusi -------------------------------------------
 LAST_ORDER_SECONDS = 0.0
 _ENTRY_PAUSE_UNTIL = 0.0
+ENTRY_ORDER_LATENCIES = deque(maxlen=50)
+CLOSE_ORDER_LATENCIES = deque(maxlen=50)
 
 
 def _note_order_latency(elapsed: float, request: dict) -> None:
     """Catat lama order_send; beri peringatan dan jeda entry bila lambat."""
     global LAST_ORDER_SECONDS, _ENTRY_PAUSE_UNTIL
+    if (isinstance(elapsed, bool) or not isinstance(elapsed, (int, float))
+            or not math.isfinite(elapsed) or elapsed < 0):
+        log.error("Latensi order_send tidak valid: %r", elapsed)
+        return
     LAST_ORDER_SECONDS = elapsed
+    kind = "TUTUP" if "position" in request else "ENTRY"
+    latencies = CLOSE_ORDER_LATENCIES if kind == "TUTUP" else ENTRY_ORDER_LATENCIES
+    latencies.append(float(elapsed))
     warn = CFG.slow_order_warn_sec
     if warn <= 0 or elapsed < warn:
         return
-    kind = "TUTUP" if "position" in request else "ENTRY"
+    average_latency = sum(latencies) / len(latencies)
+    maximum_latency = max(latencies)
     log.warning(
-        "order_send %s LAMBAT %.1f dtk (batas %.1f dtk) | symbol=%s "
+        "order_send %s LAMBAT %.1f dtk (batas %.1f dtk; "
+        "rata-rata %.2f dtk, maks %.2f dtk) | symbol=%s "
         "-> kemungkinan server/koneksi bermasalah, harga isi bisa jauh dari sinyal",
-        kind, elapsed, warn, request.get("symbol"),
+        kind, elapsed, warn, average_latency, maximum_latency,
+        request.get("symbol"),
     )
     if CFG.slow_order_pause_sec > 0:
         _ENTRY_PAUSE_UNTIL = max(
@@ -991,12 +1054,15 @@ def _realized_deal_profit(deal_ticket):
         return None
     if ticket <= 0:
         return None
+    history_get = getattr(mt5, "history_deals_get", None)
+    if not callable(history_get):
+        return None
     for attempt in range(3):
         try:
-            deals = mt5.history_deals_get(ticket=ticket)
+            deals = history_get(ticket=ticket)
         except (TypeError, ValueError, RuntimeError, OSError):
             return None
-        if deals:
+        if isinstance(deals, (tuple, list)) and deals:
             deal = deals[0]
             parts = [
                 getattr(deal, name, 0.0)
@@ -1005,6 +1071,8 @@ def _realized_deal_profit(deal_ticket):
             if all(isinstance(v, (int, float)) and math.isfinite(v)
                    for v in parts):
                 return float(sum(parts))
+            return None
+        if deals is not None and not isinstance(deals, (tuple, list)):
             return None
         if attempt < 2:
             time.sleep(0.1)
@@ -1068,6 +1136,12 @@ def select_entry_profile(side, market, trend_open: int) -> str:
 
 def profile_tp_multiplier(profile: str):
     return CFG.hybrid_tp_atr_multiplier if profile == PROFILE_TREND else None
+
+
+def profile_sl_multiplier(profile: str):
+    if profile == PROFILE_TREND and CFG.hybrid_sl_atr_multiplier > 0:
+        return CFG.hybrid_sl_atr_multiplier
+    return CFG.sl_atr_multiplier
 
 
 def exit_settings_for(profile: str):
@@ -1300,6 +1374,13 @@ def open_trade(side: str, info, tick, atr_value: float, on_open=None,
         log.error("Entry %s diblokir oleh guard transaksi: %s",
                   side, guard["reason"])
         return False
+    pause_remaining = entry_pause_remaining()
+    if pause_remaining > 0:
+        log.warning(
+            "Entry %s ditahan karena jeda order lambat masih %.1f dtk",
+            side, pause_remaining,
+        )
+        return False
     try:
         _validate_symbol_info(info)
         if side not in ("BUY", "SELL"):
@@ -1308,7 +1389,9 @@ def open_trade(side: str, info, tick, atr_value: float, on_open=None,
                 or not math.isfinite(CFG.sl_atr_multiplier)
                 or CFG.sl_atr_multiplier <= 0
                 or not math.isfinite(CFG.tp_atr_multiplier)
-                or CFG.tp_atr_multiplier <= 0):
+                or CFG.tp_atr_multiplier <= 0
+                or not math.isfinite(profile_sl_multiplier(profile))
+                or profile_sl_multiplier(profile) <= 0):
             raise ValueError("ATR atau multiplier SL/TP tidak valid")
         if (not math.isfinite(tick.bid) or not math.isfinite(tick.ask)
                 or tick.bid <= 0 or tick.ask < tick.bid):
@@ -1321,7 +1404,8 @@ def open_trade(side: str, info, tick, atr_value: float, on_open=None,
         price = tick.ask if side == "BUY" else tick.bid
         otype = mt5.ORDER_TYPE_BUY if side == "BUY" else mt5.ORDER_TYPE_SELL
         sl, tp, sl_distance, _, spread = _entry_levels(
-            side, price, info, tick, atr_value, tp_multiplier
+            side, price, info, tick, atr_value, tp_multiplier,
+            profile_sl_multiplier(profile),
         )
 
         volume = calc_lot(info, sl_distance, price, sl, otype)
@@ -1355,7 +1439,7 @@ def open_trade(side: str, info, tick, atr_value: float, on_open=None,
                     raise ValueError("Harga bid/ask terbaru tidak valid")
                 levels = _entry_levels(
                     side, refreshed_price, info, refreshed_tick, atr_value,
-                    tp_multiplier,
+                    tp_multiplier, profile_sl_multiplier(profile),
                 )
                 request["price"] = refreshed_price
                 request["sl"], request["tp"] = levels[:2]
@@ -1379,9 +1463,12 @@ def open_trade(side: str, info, tick, atr_value: float, on_open=None,
     res = send(req, reprice_entry)
     if res:
         actual_entry = res.price if res.price else price
-        if on_open is not None:
-            on_open(res, side, atr_value, actual_entry, execution_time_msc[0])
         actual_volume = getattr(res, "volume", 0.0) or req["volume"]
+        if on_open is not None:
+            on_open(
+                res, side, atr_value, actual_entry, execution_time_msc[0],
+                request=dict(req), volume=actual_volume,
+            )
         actual_sl_distance = abs(actual_entry - req["sl"])
         actual_tp_distance = abs(req["tp"] - actual_entry)
         rr = actual_tp_distance / actual_sl_distance if actual_sl_distance else 0
@@ -1702,6 +1789,10 @@ def modify_sl(p, new_sl: float, info, tick, mode: str = "MANUAL") -> bool:
     if (previous_attempt is not None
             and abs(new_sl - previous_attempt[0]) < retry_step
             and now - previous_attempt[1] < 1.0):
+        log.warning(
+            "SL #%s retry ditahan agar request modifikasi tidak berulang",
+            p.ticket,
+        )
         return False
     SL_MODIFICATION_ATTEMPTS[p.ticket] = (new_sl, now)
 
@@ -1728,6 +1819,28 @@ def modify_sl(p, new_sl: float, info, tick, mode: str = "MANUAL") -> bool:
 
     retcode = getattr(res, "retcode", None)
     name = _retcode_name(retcode)
+    if name == "TRADE_RETCODE_POSITION_CLOSED":
+        SL_MODIFICATION_ATTEMPTS.pop(p.ticket, None)
+        log.info(
+            "SL #%s tidak diubah: posisi sudah tertutup di MT5",
+            p.ticket,
+        )
+        return False
+    if name == "TRADE_RETCODE_FROZEN":
+        refreshed = mt5.positions_get(symbol=p.symbol)
+        if refreshed is None:
+            log.warning(
+                "SL #%s ditolak karena freeze level; posisi tidak dapat "
+                "disegarkan: %s",
+                p.ticket, mt5.last_error(),
+            )
+        else:
+            log.warning(
+                "SL #%s ditolak karena freeze level; posisi disegarkan "
+                "untuk memeriksa status terbaru",
+                p.ticket,
+            )
+        return False
     if (retcode != mt5.TRADE_RETCODE_DONE
             and name != "TRADE_RETCODE_NO_CHANGES"):
         if name in ("UNKNOWN", "TRADE_RETCODE_TIMEOUT",
@@ -2205,8 +2318,34 @@ class PulseEngine(threading.Thread):
 
     # ---- profil Hybrid per posisi ----
     def _profile_of(self, position) -> str:
+        context = self.position_atr_registry.context_for(position)
+        if (context is not None
+                and context.get("magic") == CFG.magic
+                and context.get("symbol") == CFG.symbol
+                and context.get("profile") in (PROFILE_SCALP, PROFILE_TREND)):
+            return context["profile"]
         key = int(getattr(position, "identifier", 0) or position.ticket)
         return self.position_profile.get(key, PROFILE_SCALP)
+
+    def _position_initial_risk(self, position):
+        context = self.position_atr_registry.context_for(position)
+        if (context is None or context.get("magic") != CFG.magic
+                or context.get("symbol") != CFG.symbol):
+            return None
+        initial_risk = context.get("initial_risk")
+        original_volume = context.get("volume")
+        current_volume = getattr(position, "volume", None)
+        if (isinstance(initial_risk, bool)
+                or not isinstance(initial_risk, (int, float))
+                or not math.isfinite(initial_risk) or initial_risk <= 0
+                or isinstance(original_volume, bool)
+                or not isinstance(original_volume, (int, float))
+                or not math.isfinite(original_volume) or original_volume <= 0
+                or isinstance(current_volume, bool)
+                or not isinstance(current_volume, (int, float))
+                or not math.isfinite(current_volume) or current_volume <= 0):
+            return None
+        return initial_risk * current_volume / original_volume
 
     def _record_profile(self, result, profile: str) -> None:
         order_id = int(getattr(result, "order", 0) or 0)
@@ -2251,6 +2390,7 @@ class PulseEngine(threading.Thread):
                 raise RuntimeError(
                     "Identitas akun atau mode akun tidak valid setelah reconnect startup"
                 )
+        self.position_atr_registry.bind_account(acc.login, acc.server)
         _validate_symbol_info(info)
         _validate_engine_settings()
         self.coordinator.set_momentum_engine(
@@ -2516,6 +2656,14 @@ class PulseEngine(threading.Thread):
             risk_snapshot = self.coordinator.evaluate_risk(
                 acc, day_start_equity, high_water_equity, floating_profit,
                 daily_trade_count, CFG,
+                [
+                    PositionRisk(
+                        position.ticket, self._profile_of(position),
+                        position.profit + getattr(position, "swap", 0.0),
+                        self._position_initial_risk(position),
+                    )
+                    for position in managed_positions
+                ],
             )
             consecutive_loss_decision = (
                 self.coordinator.evaluate_consecutive_losses(
@@ -2587,10 +2735,33 @@ class PulseEngine(threading.Thread):
                 and CFG.close_positions_on_floating_loss
             ) or (
                 risk_snapshot.drawdown_hit and CFG.close_positions_on_drawdown
-            )
+            ) or bool(risk_snapshot.invalid_position_risk_tickets)
             if close_on_risk_limit:
                 for position in managed_positions:
                     if position.ticket in self.protected:
+                        continue
+                    should_close = (
+                        risk_snapshot.daily_loss_hit
+                        and CFG.close_positions_on_daily_loss
+                    ) or (
+                        risk_snapshot.drawdown_hit
+                        and CFG.close_positions_on_drawdown
+                    ) or (
+                        position.ticket
+                        in risk_snapshot.invalid_position_risk_tickets
+                    ) or (
+                        CFG.close_positions_on_floating_loss
+                        and position.ticket in (
+                            set(risk_snapshot.global_emergency_close_tickets)
+                            | {
+                                ticket
+                                for tickets
+                                in risk_snapshot.profile_close_tickets.values()
+                                for ticket in tickets
+                            }
+                        )
+                    )
+                    if not should_close:
                         continue
                     close_position(position, info, tick, "risk-limit")
                 refreshed_info, managed_positions = self._positions_or_reconnect(
@@ -2906,10 +3077,35 @@ class PulseEngine(threading.Thread):
                         return True
 
                     def register_opened(result, opened_side, opened_atr,
-                                        price, time_msc):
-                        self.position_atr_registry.register_open(
-                            result, opened_side, opened_atr, price, time_msc
-                        )
+                                        price, time_msc, request=None,
+                                        volume=None):
+                        initial_risk = None
+                        if request is not None and volume is not None:
+                            try:
+                                initial_risk = _estimate_monetary_risk(
+                                    opened_side, CFG.symbol, volume, price,
+                                    request.get("sl"),
+                                )
+                            except (TypeError, ValueError, ArithmeticError,
+                                    RuntimeError) as exc:
+                                log.error(
+                                    "Risiko awal posisi tidak dapat dihitung: %s",
+                                    exc,
+                                )
+                        try:
+                            self.position_atr_registry.register_open(
+                                result, opened_side, opened_atr, price,
+                                time_msc, profile=entry_profile,
+                                initial_sl=request.get("sl") if request else None,
+                                initial_tp=request.get("tp") if request else None,
+                                volume=volume, initial_risk=initial_risk,
+                                magic=CFG.magic, symbol=CFG.symbol,
+                            )
+                        except (TypeError, ValueError, ArithmeticError) as exc:
+                            log.exception(
+                                "Konteks risiko awal posisi gagal disimpan: %s",
+                                exc,
+                            )
                         self._record_profile(result, entry_profile)
                         try:
                             order_id = int(getattr(result, "order", 0) or 0)

@@ -1,6 +1,14 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Iterable, List, Optional
+
+
+@dataclass(frozen=True)
+class PositionRisk:
+    ticket: int
+    profile: str
+    floating_profit: float
+    initial_risk: Optional[float]
 
 
 @dataclass(frozen=True)
@@ -24,6 +32,16 @@ class RiskSnapshot:
     drawdown_hit: bool
     daily_trades_hit: bool
     blocking_reasons: List[str]
+    global_halt_reasons: List[str] = field(default_factory=list)
+    global_emergency_hit: bool = False
+    global_emergency_limit: float = 0.0
+    global_emergency_close_tickets: List[int] = field(default_factory=list)
+    profile_risk_limits: dict = field(default_factory=dict)
+    profile_floating_losses: dict = field(default_factory=dict)
+    profile_risk_hits: dict = field(default_factory=dict)
+    profile_close_tickets: dict = field(default_factory=dict)
+    position_risk_breached_tickets: List[int] = field(default_factory=list)
+    invalid_position_risk_tickets: List[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -46,7 +64,8 @@ class ConsecutiveLossDecision:
 class RiskManagementEngine:
     def evaluate_portfolio(self, account, day_start_equity: float,
                            high_water_equity: float, floating_profit: float,
-                           trades_today: int, settings) -> RiskSnapshot:
+                           trades_today: int, settings,
+                           positions: Iterable[PositionRisk] = ()) -> RiskSnapshot:
         equity = getattr(account, "equity", None)
         margin = getattr(account, "margin", None)
         margin_level = getattr(account, "margin_level", None)
@@ -67,7 +86,50 @@ class RiskManagementEngine:
             raise ValueError("Jumlah transaksi harian tidak valid")
 
         daily_loss = max(0.0, day_start_equity - equity)
-        floating_loss = max(0.0, -floating_profit)
+        positions = list(positions)
+        profile_names = ("SCALP", "TREND")
+        profile_floating_losses = {name: 0.0 for name in profile_names}
+        profile_positions = {name: [] for name in profile_names}
+        profile_risk_totals = {name: 0.0 for name in profile_names}
+        invalid_position_risk_tickets = []
+        position_risk_breached_tickets = []
+        gross_floating_loss = 0.0
+
+        for position in positions:
+            ticket = getattr(position, "ticket", 0)
+            valid_ticket = (
+                isinstance(ticket, int) and not isinstance(ticket, bool)
+                and ticket > 0
+            )
+            if not valid_ticket:
+                raise ValueError("Ticket posisi untuk evaluasi risiko tidak valid")
+            profile = getattr(position, "profile", None)
+            profit = getattr(position, "floating_profit", None)
+            initial_risk = getattr(position, "initial_risk", None)
+            if (not isinstance(profit, (int, float))
+                    or isinstance(profit, bool) or not math.isfinite(profit)):
+                invalid_position_risk_tickets.append(ticket)
+                continue
+            loss = max(0.0, -profit)
+            gross_floating_loss += loss
+            if profile not in profile_names:
+                invalid_position_risk_tickets.append(ticket)
+                continue
+            profile_floating_losses[profile] += loss
+            profile_positions[profile].append(position)
+            if (not isinstance(initial_risk, (int, float))
+                    or isinstance(initial_risk, bool)
+                    or not math.isfinite(initial_risk) or initial_risk <= 0):
+                invalid_position_risk_tickets.append(ticket)
+                continue
+            profile_risk_totals[profile] += initial_risk
+            if loss > initial_risk:
+                position_risk_breached_tickets.append(ticket)
+
+        if positions:
+            floating_loss = gross_floating_loss
+        else:
+            floating_loss = max(0.0, -floating_profit)
         drawdown_base = (
             high_water_equity if settings.drawdown_from_high_watermark
             else day_start_equity
@@ -80,9 +142,79 @@ class RiskManagementEngine:
         current_margin_level = margin_level if margin_level is not None else 0.0
 
         daily_hit = daily_loss >= settings.max_daily_loss
+        global_emergency_limit = getattr(
+            settings, "global_emergency_floating_loss", 0.0
+        )
+        if (isinstance(global_emergency_limit, bool)
+                or not isinstance(global_emergency_limit, (int, float))
+                or not math.isfinite(global_emergency_limit)
+                or global_emergency_limit < 0):
+            raise ValueError("Batas global emergency floating loss tidak valid")
+        if global_emergency_limit <= 0:
+            global_emergency_limit = settings.max_floating_loss
+        global_emergency_hit = (
+            global_emergency_limit > 0
+            and floating_loss >= global_emergency_limit
+        )
+        profile_risk_limits = {}
+        profile_risk_hits = {}
+        profile_close_tickets = {}
+        for profile in profile_names:
+            configured_limit = getattr(
+                settings, f"{profile.lower()}_max_floating_loss", 0.0
+            )
+            if (isinstance(configured_limit, bool)
+                    or not isinstance(configured_limit, (int, float))
+                    or not math.isfinite(configured_limit)
+                    or configured_limit < 0):
+                raise ValueError(
+                    f"Batas floating loss {profile} tidak valid"
+                )
+            limit = (
+                float(configured_limit) if configured_limit > 0
+                else profile_risk_totals[profile]
+            )
+            invalid_profile_tickets = [
+                getattr(position, "ticket", 0)
+                for position in positions
+                if getattr(position, "profile", None) == profile
+                and getattr(position, "ticket", 0)
+                in invalid_position_risk_tickets
+            ]
+            hit = (
+                (limit > 0
+                 and profile_floating_losses[profile] >= limit)
+                or bool(invalid_profile_tickets)
+            )
+            profile_risk_limits[profile] = limit
+            profile_risk_hits[profile] = hit
+            profile_close_tickets[profile] = (
+                sorted({
+                    getattr(position, "ticket", 0)
+                    for position in profile_positions[profile]
+                } | set(invalid_profile_tickets))
+                if hit else []
+            )
+        invalid_position_risk_tickets = sorted(set(
+            invalid_position_risk_tickets
+        ))
+        position_risk_breached_tickets = sorted(set(
+            position_risk_breached_tickets
+        ))
+        global_emergency_close_tickets = (
+            sorted({
+                getattr(position, "ticket", 0)
+                for position in positions
+                if isinstance(getattr(position, "ticket", None), int)
+                and not isinstance(getattr(position, "ticket", None), bool)
+                and getattr(position, "ticket", 0) > 0
+            })
+            if global_emergency_hit else []
+        )
         floating_hit = (
-            settings.max_floating_loss > 0
-            and floating_loss >= settings.max_floating_loss
+            global_emergency_hit
+            or any(profile_risk_hits.values())
+            or bool(invalid_position_risk_tickets)
         )
         drawdown_hit = (
             settings.max_drawdown_pct > 0
@@ -93,11 +225,26 @@ class RiskManagementEngine:
         if daily_hit:
             reasons.append("batas rugi harian")
         if floating_hit:
-            reasons.append("batas floating loss")
+            if global_emergency_hit:
+                reasons.append("batas global emergency floating loss")
+            for profile in profile_names:
+                if profile_risk_hits[profile]:
+                    reasons.append(f"batas floating loss {profile}")
+            reasons.extend(
+                f"risiko posisi tidak valid #{ticket}"
+                for ticket in invalid_position_risk_tickets
+            )
         if drawdown_hit:
             reasons.append("batas maximum drawdown")
         if daily_trades_hit:
             reasons.append("batas trades/hari")
+        global_halt_reasons = []
+        if daily_hit:
+            global_halt_reasons.append("batas rugi harian")
+        if drawdown_hit:
+            global_halt_reasons.append("batas maximum drawdown")
+        if daily_trades_hit:
+            global_halt_reasons.append("batas trades/hari")
         return RiskSnapshot(
             daily_loss=daily_loss,
             floating_loss=floating_loss,
@@ -109,6 +256,16 @@ class RiskManagementEngine:
             drawdown_hit=drawdown_hit,
             daily_trades_hit=daily_trades_hit,
             blocking_reasons=reasons,
+            global_halt_reasons=global_halt_reasons,
+            global_emergency_hit=global_emergency_hit,
+            global_emergency_limit=float(global_emergency_limit),
+            global_emergency_close_tickets=global_emergency_close_tickets,
+            profile_risk_limits=profile_risk_limits,
+            profile_floating_losses=profile_floating_losses,
+            profile_risk_hits=profile_risk_hits,
+            profile_close_tickets=profile_close_tickets,
+            position_risk_breached_tickets=position_risk_breached_tickets,
+            invalid_position_risk_tickets=invalid_position_risk_tickets,
         )
 
     def validate_order(self, account, symbol: str, order_type: int,

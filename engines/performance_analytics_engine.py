@@ -412,6 +412,24 @@ class PerformanceAnalyticsEngine:
             ).fetchone()
         return int(row["order_count"])
 
+    def realized_daily_loss_since(
+        self, account_login: int, server: str, magic: int, symbol: str,
+        start_msc: int,
+    ) -> float:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT COALESCE(
+                    SUM(profit + commission + swap + fee), 0.0
+                ) AS net_result
+                FROM deals
+                WHERE account_login = ? AND server = ? AND magic = ?
+                  AND symbol = ? AND time_msc >= ? AND is_close = 1
+                """,
+                (account_login, server, magic, symbol, start_msc),
+            ).fetchone()
+        return max(0.0, -float(row["net_result"] if row else 0.0))
+
     def consecutive_loss_streak(
         self, account_login: int, server: str, magic: int, symbol: str,
         open_position_ids: Iterable[int] = (),

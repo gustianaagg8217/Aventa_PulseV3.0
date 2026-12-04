@@ -130,6 +130,8 @@ class RiskManagementEngineTests(unittest.TestCase):
         )
 
         self.assertTrue(snapshot.floating_loss_hit)
+        self.assertEqual(snapshot.floating_loss, 1.0)
+        self.assertEqual(snapshot.profile_floating_losses["TREND"], 1.0)
         self.assertEqual(snapshot.invalid_position_risk_tickets, [103])
         self.assertIn("risiko posisi tidak valid #103",
                       snapshot.blocking_reasons)
