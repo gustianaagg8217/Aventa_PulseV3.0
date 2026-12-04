@@ -1,0 +1,253 @@
+# Aventa Pulse V3
+
+> **Versi 3:** Folder ini adalah salinan mandiri dari basis proyek V2 yang dikembangkan menjadi V3. V3 tidak mengimpor kode dari folder V2; perubahan berikutnya di sini terpisah dari V2. Dengan kata lain, jalur pengembangan V2 dialihkan menjadi V3 di folder ini.
+
+AVENTA PULSE adalah aplikasi trading berbasis Python untuk MetaTrader 5. Aplikasi ini menyediakan antarmuka GUI dan mode CLI, dengan strategi momentum tick serta pengelolaan entry, exit, dan risiko.
+
+> **Peringatan:** Uji aplikasi di akun demo terlebih dahulu. Trading dapat menyebabkan kerugian finansial. Pastikan pengaturan akun dan risiko sudah diperiksa sebelum menjalankan aplikasi. Jangan aktifkan trading akun real kecuali Anda memahami dan menerima risikonya.
+
+## Persyaratan
+
+- Windows
+- Python 3
+- MetaTrader 5 desktop terpasang dan akun sudah login
+- MetaTrader 5 Algo Trading aktif
+
+## Instalasi
+
+Buka PowerShell di folder proyek, lalu jalankan:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+```
+
+Jika PowerShell menolak aktivasi virtual environment, Anda dapat menjalankan Python dari `.venv\Scripts\python.exe` secara langsung.
+
+## Menjalankan aplikasi
+
+Untuk membuka antarmuka GUI:
+
+```powershell
+python aventa_pulse_gui.py
+```
+
+Atau gunakan file batch:
+
+```text
+Start_aventa_pulse_gui_v3.bat
+```
+
+Untuk menjalankan mode CLI:
+
+```powershell
+python aventa_pulse.py
+```
+
+Hentikan mode CLI dengan `Ctrl+C`.
+
+## Membuat installer Windows
+
+Bagian ini untuk komputer pengembang/pembuat paket. Siapkan Python, dependensi
+aplikasi, PyInstaller, dan Inno Setup 6 (termasuk `ISCC.exe`):
+
+```powershell
+python -m pip install -r requirements.txt
+python -m pip install pyinstaller
+```
+
+Setelah Inno Setup 6 tersedia, klik dua kali `Build_EXE.bat`. Hasil yang
+dibagikan kepada pembeli adalah installer
+`dist\AventaPulse_Setup_BuildNNNN_yyyyMMdd_HHmmss.exe`. File EXE aplikasi
+perantara juga dibuat di `dist`, dengan nomor build dan timestamp yang sama.
+Installer menyertakan `BacktestTuner.exe` terpisah untuk menjalankan backtest
+dan pencarian parameter tanpa membuka menu tersebut di GUI utama.
+
+Pembeli cukup menjalankan installer; Python, PyInstaller, dan paket Python
+tidak perlu dipasang di komputer mereka. Aplikasi dipasang untuk pengguna
+Windows saat ini tanpa hak administrator. Konfigurasi dan data tersimpan di
+`%LOCALAPPDATA%\AventaPulse`. Inno Setup hanya diperlukan di komputer pembuat
+installer, bukan komputer pembeli.
+
+MetaTrader 5 desktop tetap harus tersedia dan sudah login di komputer pembeli;
+installer ini tidak menyertakan terminal MetaTrader 5.
+
+## Konfigurasi dan data lokal
+
+Pengaturan aplikasi disimpan di `aventa_pulse_config.json`. Sesuaikan simbol, lokasi terminal MT5, batas posisi, dan parameter risiko sebelum memulai. Aplikasi juga membuat file log dan file data runtime lokal; file-file tersebut tidak disertakan dalam Git.
+
+Pastikan terminal MT5 yang digunakan sesuai dengan konfigurasi dan memiliki koneksi ke akun yang benar.
+
+### Prioritas batas posisi dan risiko profil
+
+- `max_positions` adalah batas global tertinggi untuk semua posisi Aventa Pulse.
+  `max_positions_per_side` membatasi posisi BUY atau SELL, sedangkan
+  `hybrid_max_trend_positions` membatasi posisi TREND. Semua batas berlaku
+  bersama-sama; kapasitas efektif tidak pernah melebihi `max_positions`.
+- `hybrid_sl_atr_multiplier: 0` mewarisi `sl_atr_multiplier` SCALP.
+- `scalp_max_floating_loss` dan `trend_max_floating_loss` menggunakan mata
+  uang akun. Nilai `0` pada keduanya memakai total risiko SL awal profil
+  masing-masing; `max_floating_loss` tidak menjadi batas SCALP dan tetap
+  mendukung konfigurasi lama sebagai fallback emergency global.
+- `global_emergency_floating_loss` adalah batas gross floating loss seluruh
+  posisi Aventa Pulse yang dikelola. Nilai `0` menggunakan `max_floating_loss`
+  lama; jika keduanya `0`, emergency floating limit nonaktif. Batas profil dan
+  batas emergency global dievaluasi terpisah. Ambang ini selalu memblokir
+  entry; posisi ditutup saat ambang tercapai hanya jika
+  `close_positions_on_floating_loss` aktif. Semua kalkulasi hanya memakai
+  posisi dengan symbol dan magic Aventa Pulse.
+- Floating P/L memakai nilai posisi yang dilaporkan MT5; risiko SL awal dihitung
+  melalui `order_calc_profit` MT5 agar mengikuti kontrak simbol dan mata uang
+  akun broker. Posisi tanpa SL atau dengan risiko yang tidak dapat divalidasi
+  memblokir entry dan memicu upaya penutupan fail-safe.
+- `preserve_positions_on_start` mencegah pengelolaan exit normal pada posisi lama,
+  tetapi tidak menonaktifkan penutupan keselamatan akibat batas risiko.
+- Halt rugi harian dan drawdown bersifat global dan persisten hingga hari
+  trading berikutnya. Batas floating loss dan batas jumlah transaksi harian
+  memblokir entry sementara dan dievaluasi ulang dari data terbaru.
+- Jika status entry masih dihentikan setelah batas floating loss diperbaiki,
+  klik **Reset Entry** saat bot berjalan. Reset hanya diterima ketika seluruh
+  batas risiko aktif sudah pulih; halt rugi harian dan drawdown tidak dapat
+  dihapus dengan tombol ini.
+- `max_daily_loss` menghitung penurunan equity bersih dari equity awal hari
+  broker yang disimpan persisten. Ini bukan akumulasi gross kerugian trade:
+  perubahan equity mencakup realized dan floating P/L serta aktivitas akun
+  lainnya, dan profit dapat mengimbangi kerugian sebelumnya. `realized_daily_loss`
+  dilaporkan terpisah sebagai rugi bersih deal tertutup strategi (profit,
+  commission, swap, fee) yang difilter menurut akun, magic, symbol, dan hari;
+  data deal disimpan di SQLite agar dapat dipulihkan setelah restart.
+- Log startup membedakan `account_info().trade_mode` dari opsi aplikasi
+  `allow_live_trading`; aplikasi tidak mengubah mode akun maupun pengaturan
+  trading secara otomatis.
+
+## Menjalankan tes
+
+Jalankan seluruh tes dari folder proyek:
+
+```powershell
+python -m unittest discover -s tests
+```
+
+## Backtest dan pencarian parameter
+
+Tanpa CSV, script terhubung ke terminal MT5 dan mengambil 30 hari tick historis
+untuk `XAUUSD` secara otomatis. Pastikan terminal MT5 sudah terpasang, akun
+sudah login, dan histori simbol tersedia. Jalankan dari folder proyek untuk
+membuka GUI Backtest Tuner:
+
+```powershell
+python backtest_tuner.py
+```
+
+Pilih sumber MT5 atau CSV, atur parameter pencarian, lalu jalankan backtest.
+GUI menampilkan progres, kandidat terbaik, aktivitas, dan lokasi laporan CSV.
+Mode MT5 hanya membaca data dan metadata; tidak mengirim order.
+
+Mode CLI tetap tersedia untuk otomasi atau pemanggilan dengan argumen, misalnya
+`--symbol EURUSD`, `--days 60`, atau `--path <terminal.exe>`. Mode CSV melalui
+`--ticks` memerlukan `--point`, `--cash-per-price-unit-per-lot`, dan
+`--initial-equity`. Saat tidak ada kandidat yang memenuhi filter training,
+aktivitas merangkum alasan entry paling sering tertahan.
+
+Spread diperhitungkan dari bid/ask. Komisi dan slippage default 0; isi
+`--commission-per-lot` dan `--slippage-points` sesuai broker agar biaya
+simulasi lebih realistis. OHLC timeframe ATR dibentuk dari midpoint tick dan
+hanya candle yang sudah selesai dipakai untuk indikator. Eksekusi, latensi,
+swap, perubahan konversi mata uang, dan gap di luar tick yang tersedia tidak
+dapat direproduksi sepenuhnya.
+
+Pencarian menggunakan 70% awal data untuk memilih kandidat dan 30% akhir untuk
+uji out-of-sample; kandidat dengan trade training kurang dari 10 atau drawdown
+di atas 10% diabaikan. Rentang bisa disesuaikan melalui `--min-move-points`,
+`--min-tick-ratio`, `--entry-min-score`, `--sl-atr-multipliers`,
+`--tp-atr-multipliers`, `--min-trades`, `--max-drawdown-pct`, dan
+`--train-fraction`. Hasil disimpan di `backtest_results.csv`. Script hanya
+memberi peringkat parameter berdasarkan periode training; selalu tinjau hasil
+out-of-sample, uji pada akun demo, dan ubah konfigurasi utama secara manual.
+Backtest ini mensimulasikan maksimal satu posisi aktif sehingga cocok dengan
+konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
+
+## Struktur proyek
+
+- `aventa_pulse.py` — engine utama dan mode CLI
+- `aventa_pulse_gui.py` — antarmuka pengguna
+- `backtest_tuner.py` — backtest offline dan pencarian parameter dari tick MT5/CSV
+- `engines/` — modul analisis pasar, momentum, entry, exit, dan manajemen risiko
+- `tests/` — tes otomatis
+
+## Revisi 1 — Audit PHASE 0
+
+> Status: audit selesai. Belum ada perubahan PHASE 1 atau implementasi kode.
+> Menunggu persetujuan sebelum melanjutkan pengembangan.
+
+### Struktur aktual
+
+- `aventa_pulse.py` mengelola loop trading, MT5, eksekusi, posisi, risiko harian, retry/reconnect, dan komunikasi thread-safe ke GUI.
+- `aventa_pulse_gui.py` menyediakan dashboard, pengaturan, log, kontrol start/stop/reset, dan pembaruan status berkala.
+- `backtest_tuner.py` menyediakan backtest tick MT5/CSV, pencarian parameter, GUI tuner, dan laporan CSV.
+- `engines/master_coordinator.py` menjadi pusat modular yang menghubungkan momentum, pasar, entry, exit, risiko, dan analytics.
+- Engine pendukung: `tick_momentum_engine.py`, `market_intelligence_engine.py`, `adaptive_entry_engine.py`, `intelligent_exit_engine.py`, `risk_management_engine.py`, `performance_analytics_engine.py`, `indicators.py`, dan `app_paths.py`.
+- Penyimpanan runtime mencakup konfigurasi JSON, SQLite analytics, konteks ATR/posisi, guard order ambigu, dan log.
+
+### Fitur yang sudah berjalan
+
+- Momentum tick, ADX/EMA/ATR/RSI, struktur pasar dasar, reversal warning, dan deteksi false breakout.
+- Entry scoring adaptif, Hybrid SCALP/TREND, profil exit, spread absolut dan spread terhadap TP.
+- Break-even, trailing, exit waktu/opposite/reversal, close basket profit, dan perlindungan TREND dari basket.
+- Lot tetap/berbasis risiko, limit margin, rugi harian, floating loss, drawdown, jumlah trade, dan persistensi risiko harian.
+- Validasi akun real/demo, guard order ambigu, partial-fill guard, verifikasi close/SL, reconnect MT5, dan histori deal SQLite.
+- Dashboard engine, status entry/risk, posisi, performa, dan log streaming ke GUI.
+- Backtest training/out-of-sample, filter spread, ATR, dan pencarian parameter.
+
+### Delapan engine revisi
+
+1. **Market Regime**: dapat dikembangkan di `MarketIntelligenceEngine`; saat ini baru memiliki kondisi pasar seperti `STRONG_TREND`, `WEAK_TREND`, `SIDEWAYS`, dan volatilitas.
+2. **Dynamic Spread Intelligence**: harus meningkatkan pembatas spread statis saat ini dengan rata-rata, anomali, rasio ATR/TP, dan spike protection.
+3. **Smart Entry Confirmation**: sebagian ada di `AdaptiveEntryEngine`; belum memiliki lapisan breakout, candle confirmation, dan multi-timeframe lengkap.
+4. **Adaptive Exit Intelligence**: dapat dikembangkan di `IntelligentExitEngine`; partial close dan per-regime behavior belum tersedia.
+5. **Smart Risk Allocation**: dapat dikembangkan di `RiskManagementEngine`; dynamic lot berbasis SL sudah ada, tetapi belum ada consecutive-loss cooldown dan control tambahan secara lengkap.
+6. **False Breakout Detection**: deteksi dasar sudah ada di market engine, tetapi perlu status confidence dan konfirmasi momentum/reaksi lanjutan.
+7. **Economic News Intelligence**: belum tersedia engine berita ekonomi/cache/kalender.
+8. **Trade Performance Intelligence**: analytics SQLite sudah tersedia, tetapi belum lengkap untuk sesi, regime, entry score, profil strategi, BUY/SELL, expected payoff, dan rekomendasi CSV/JSON.
+
+### Modul yang dapat dikembangkan tanpa engine baru
+
+- `MarketIntelligenceEngine`: regime, volatilitas stabil, hysteresis, confidence, dan false-breakout.
+- `AdaptiveEntryEngine`: lapis scoring, WAIT/REJECT terstruktur, candle/breakout/multi-timeframe scoring.
+- `IntelligentExitEngine`: exit adaptif per regime dan proteksi posisi.
+- `RiskManagementEngine`: margin/risk allocation, consecutive loss, cooldown, exposure, dan rejection reason.
+- `PerformanceAnalyticsEngine`: ringkasan performa, analisis kelompok, CSV/JSON, dan rekomendasi tanpa auto-tuning.
+- `MasterEngineCoordinator`: tetap menjadi central decision engine dan satu jalur dispatch entry.
+
+### Potensi konflik antar-engine
+
+- Exit engine saat ini dapat menutup atau memodifikasi posisi sebelum Central Decision Engine mengevaluasi entry berikutnya; urutan close-time dan entry-time harus tetap eksplisit.
+- Market engine memiliki aturan false-breakout/sisi yang dapat ditumpangi dengan entry engine; hasil harus menjadi satu sumber keputusan.
+- Spread statis dan rasio spread/TP dievaluasi di `aventa_pulse.py`; bila dipindahkan ke spread engine, hindari validasi ganda atau ambang yang bertentangan.
+- Risk engine mengevaluasi portfolio dan margin pada titik berbeda; Risk Engine harus tetap menjadi veto final order.
+- Hybrid profile digunakan oleh exit, basket, slot TREND, dan ATR registry; perubahan profile/persistence harus backward-compatible.
+- Guard, halt persisten, floating halt sementara, dan reset GUI perlu tetap terpisah agar status tidak berubah diam-diam.
+- Beberapa posisi lama/protected dapat memiliki ATR fallback; perubahan exit tidak boleh meningkatkan risiko atau menutup posisi lain/milik magic lain.
+
+### Risiko perubahan terhadap fitur lama
+
+- Konfigurasi JSON lama harus tetap terbaca: semua parameter baru membutuhkan default aman dan validasi.
+- Perubahan lot/risk sizing dapat memengaruhi volume, margin, SL/TP, dan hasil backtest; harus diuji dengan mock MT5.
+- Perubahan exit atau partial close dapat memengaruhi posisi aktif dan SL; wajib respect stop/freeze level serta tidak memperbesar risiko.
+- Market condition baru dapat mengubah entry secara diam-diam; klasifikasi stabil dan mapping konfigurasi lama perlu backward-compatible.
+- News engine yang gagal diperbarui hanya boleh memasang status `UNAVAILABLE` dan blokir entry bila konfigurasi menyatakan data diperlukan.
+- Performance engine tidak boleh mengubah parameter trading secara otomatis pada tahap pertama.
+- GUI tidak boleh menjalankan operasi berat atau MT5 synchronously pada main thread.
+
+### Rencana implementasi bertahap
+
+1. **PHASE 1 — Market Intelligence**: perlambat perubahan regime, confidence/reason, spread intelligence, dan false-breakout; tambahkan tes unit.
+2. **PHASE 2 — Entry Intelligence**: lapis konfirmasi entry, evaluasi central, dan final veto risiko.
+3. **PHASE 3 — Exit Intelligence**: perluasan adaptive exit dan partial close tanpa mengubah SCALP/TREND lama.
+4. **PHASE 4 — Risk Intelligence**: dynamic lot lanjutan, consecutive loss, exposure, dan margin protection.
+5. **PHASE 5 — News Intelligence**: kalender/cached news, timezone broker, pre/post-news blocking.
+6. **PHASE 6 — Performance Intelligence**: analisis penuh, grouping, laporan CSV/JSON, dan rekomendasi manual.
+7. **PHASE 7 — GUI**: status delapan engine, KPI ringkas, konfigurasi baru, dan reason log.
+8. **PHASE 8 — Final Validation**: regresi 87+ tes, mock MT5, integrasi, dan pengujian demo.
