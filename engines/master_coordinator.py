@@ -20,6 +20,10 @@ from engines.risk_management_engine import (
     RiskSnapshot,
 )
 from engines.tick_momentum_engine import MomentumResult, TickMomentumEngine
+from engines.exposure_intelligence_engine import ExposureIntelligenceEngine
+from engines.execution_intelligence_engine import ExecutionIntelligenceEngine
+from engines.central_decision_engine import CentralDecisionEngine
+from engines.performance_learning_engine import PerformanceLearningEngine
 
 
 class MasterEngineCoordinator:
@@ -35,6 +39,10 @@ class MasterEngineCoordinator:
         self.risk_management_engine = RiskManagementEngine()
         self.performance_analytics_engine = PerformanceAnalyticsEngine()
         self.anomaly_detection_engine = AnomalyDetectionEngine()
+        self.exposure_intelligence_engine = ExposureIntelligenceEngine()
+        self.execution_intelligence_engine = ExecutionIntelligenceEngine()
+        self.central_decision_engine = CentralDecisionEngine()
+        self.performance_learning_engine = PerformanceLearningEngine()
 
     def set_momentum_engine(self, engine: TickMomentumEngine) -> None:
         self.momentum_engine = engine
@@ -79,6 +87,23 @@ class MasterEngineCoordinator:
 
     def analyze_spread(self, *args, **kwargs):
         return self.market_engine.analyze_spread(*args, **kwargs)
+
+    def evaluate_exposure(self, *args, **kwargs):
+        return self.exposure_intelligence_engine.evaluate(*args, **kwargs)
+
+    def record_execution(self, *args, **kwargs):
+        return self.execution_intelligence_engine.record(*args, **kwargs)
+
+    def execution_summary(self):
+        return self.execution_intelligence_engine.summary()
+
+    def evaluate_learning(self, performance_report):
+        snapshot = self.performance_learning_engine.evaluate(performance_report)
+        self.performance_learning_engine.save_snapshot(snapshot)
+        return snapshot
+
+    def central_decide(self, **kwargs):
+        return self.central_decision_engine.decide(**kwargs)
 
     def evaluate_exit(self, *args, **kwargs) -> ExitDecision:
         return self.intelligent_exit_engine.evaluate(*args, **kwargs)

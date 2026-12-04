@@ -810,13 +810,13 @@ engine; koordinasi final dan sebagian gate masih berada di core.
 | 1 | Pipeline data, validasi freshness, cache, kontrak hasil, dan sinkronisasi timeframe - selesai. |
 | 2 | Perluas market intelligence: regime, struktur, liquidity, dan anomaly - selesai. |
 | 3 | Multi-timeframe, selector strategi, false-breakout, dan adaptive entry - selesai. |
-| 4 | Exit/risk, termasuk correlation exposure dengan fail-closed pada data tidak cukup. |
-| 5 | Satukan jalur eksekusi tanpa menghilangkan guard atau perilaku order lama. |
-| 6 | Pertahankan News Engine; integrasikan status dan kebijakan data unavailable. |
-| 7 | Performance learning terkendali: validasi/walk-forward, bukti statistik, versi dan rollback; tanpa auto-update parameter live. |
-| 8 | Integrasi seluruh keputusan/veto melalui Central Decision Engine dan satu hasil final. |
-| 9 | Perluas dashboard dari 8 kartu status menjadi 12 engine beserta result, confidence, waktu update, dan reason. |
-| 10 | Unit, integration, architecture, mock MT5, backtest, walk-forward, out-of-sample, fault/performance, dan forward test demo; dokumentasikan batasan. |
+| 4 | Exit/risk, termasuk correlation exposure dengan fail-closed pada data tidak cukup - selesai. |
+| 5 | Satukan jalur eksekusi tanpa menghilangkan guard atau perilaku order lama - selesai. |
+| 6 | Pertahankan News Engine; integrasikan status dan kebijakan data unavailable - selesai. |
+| 7 | Performance learning terkendali: validasi/walk-forward, bukti statistik, versi dan rollback; tanpa auto-update parameter live - selesai. |
+| 8 | Integrasi seluruh keputusan/veto melalui Central Decision Engine dan satu hasil final - selesai. |
+| 9 | Perluas dashboard dari 8 kartu status menjadi 12 engine beserta result, confidence, waktu update, dan reason - selesai. |
+| 10 | Unit, integration, architecture, mock MT5, backtest, walk-forward, out-of-sample, fault/performance, dan forward test demo - selesai dalam lingkungan lokal tanpa broker live. |
 
 ### 10. Rekomendasi struktur folder
 
@@ -980,3 +980,94 @@ MT5 hanya dipisah bila satu jalur eksekusi dan pengelolaan posisi tetap terjaga.
 - Suite penuh: **141 tes lulus**; kompilasi `aventa_pulse.py`,
   `aventa_pulse_gui.py`, `engines/`, dan `tests/` berhasil.
 - Tidak ada pengujian broker live; pengujian eksekusi tetap memakai mock/simulasi.
+
+## AVENTA PULSE 3.0 - PHASE 4–9
+
+### PHASE 4 — Exposure Intelligence
+
+- `engines/exposure_intelligence_engine.py` menilai exposure arah BUY/SELL,
+  mata uang, dan pasangan instrument yang memiliki korelasi konfigurasi.
+- Hasil bersifat opt-in melalui `exposure_enabled`; default tetap `false`.
+- Setting tersedia untuk batas lot arah, mata uang, dan exposure terkorelasi.
+- Posisi terbuka atau kandidat dengan volume/symbol/tipe tidak valid memicu
+  BLOCKED bila exposure aktif; tidak ada penutupan posisi otomatis.
+
+### PHASE 5 — Execution Intelligence
+
+- `engines/execution_intelligence_engine.py` menyimpan rekaman ENTRY/CLOSE/MODIFY
+  berisi status, retcode, latency, volume, dan slippage point.
+- Rekaman bersifat observasional dan tidak menggantikan guard MT5, requote,
+  verifikasi posisi, atau proteksi transaksi ambigu yang sudah ada.
+
+### PHASE 6 — News Integration
+
+- News Engine mempertahankan cache kalender, timezone broker, dan kebijakan
+  pre/post-news.
+- Status unavailable tetap dipisahkan dari data berita normal dan dapat
+  dipilih sebagai fail-closed melalui `news_data_required`.
+
+### PHASE 7 — Controlled Performance Learning
+
+- `engines/performance_learning_engine.py` menghasilkan rekomendasi manual dari
+  sampel performa rolling.
+- Minimum sampel adalah 5 trade; parameter live tidak diubah otomatis.
+- Registry versi dan rollback disediakan sebagai metadata terkontrol;
+  snapshot disimpan ke `aventa_pulse_learning.json`.
+
+### PHASE 8 — Central Decision
+
+- `engines/central_decision_engine.py` menggabungkan hasil market, spread,
+  entry, risk, anomaly, news, MTF, exposure, execution, dan learning.
+- Satu hasil central berisi status, action, direction, confidence, reason,
+  serta daftar veto. Prioritas core tetap dimulai dari risk/anomaly/execution.
+
+### PHASE 9 — 12 Engine Dashboard
+
+- GUI diperluas menjadi 12 kartu engine:
+  Market, Spread, Entry, Exit, Risk, False Breakout, News, Analytics,
+  Multi-Timeframe, Exposure, Execution, dan Central Decision.
+- Setiap kartu menampilkan status dan detail ringkas; source of truth tetap
+  state thread-safe `SharedState` pada `aventa_pulse.py`.
+
+### Hasil validasi PHASE 4–9
+
+- Suite penuh: **146 tes lulus**.
+- `compileall` berhasil untuk `aventa_pulse.py`, `aventa_pulse_gui.py`,
+  `engines/`, dan `tests/`.
+- Tidak ditemukan byte null pada file Python.
+- Pengujian broker, parameter live, dan perubahan posisi otomatis tidak
+  dijalankan; seluruh edge case berjalan melalui mock dan simulasi lokal.
+
+## AVENTA PULSE 3.0 - PHASE 10 selesai
+
+### Cakupan validasi final
+
+- Unit test untuk seluruh engine market, entry, exit, risk, news, analytics,
+  MTF, exposure, execution, learning, dan central decision.
+- Integration test untuk jalur core, shared state/dashboard, konfigurasi
+  legacy, rekonsiliasi posisi, dan guard eksekusi.
+- Architecture test untuk verifikasi 12 engine dan Central Decision veto.
+- Mock MT5 untuk requote, partial fill, order ambigu, offline, slippage,
+  stop/modify, dan snapshot posisi.
+- Backtest/simulasi untuk entry/exit, spread blocking, data kosong, serta
+  input tick/candle offline.
+- Walk-forward/out-of-sample melalui pemisahan periode training/test pada
+  backtest tuner dan rekomendasi parameter manual.
+- Fault/performance check untuk data hilang/stale, konfigurasi invalid,
+  ID posisi tidak valid, dan operasi broker offline.
+
+### Hasil validasi akhir
+
+- Suite lengkap: **146 tes lulus**.
+- Uji integrasi/mock terpilih: **73 tes lulus**.
+- `compileall` lulus untuk aplikasi, GUI, engine, backtest tuner, dan tests.
+- Pemeriksaan encoding: tidak ada byte null pada file Python.
+
+### Batasan penerimaan
+
+- Tidak ada order, deal, atau modifikasi posisi real yang dikirim.
+- Tidak ada akun REAL atau parameter live yang diubah otomatis.
+- Forward test demo belum dinyatakan lulus tanpa terminal MT5 demo, koneksi
+  broker, kalender live, dan data tick/candle yang benar-benar tersedia.
+- Profitabilitas serta kesesuaian broker hanya dapat dinilai setelah forward
+  test demo dan review operasional terpisah dari suite lokal.

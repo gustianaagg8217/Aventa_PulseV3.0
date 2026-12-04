@@ -147,6 +147,10 @@ class Config:
     max_portfolio_risk_pct: float = 0.0  # 0 = nonaktif; risiko total sampai SL
     consecutive_loss_limit: int = 0      # 0 = nonaktif
     consecutive_loss_cooldown_sec: float = 300.0
+    exposure_enabled: bool = False
+    max_directional_exposure_lots: float = 0.0
+    max_currency_exposure_lots: float = 0.0
+    max_correlated_exposure_lots: float = 0.0
     news_filter_enabled: bool = False
     news_data_required: bool = False
     news_pre_block_minutes: int = 15
@@ -380,6 +384,15 @@ def _default_state() -> dict:
         "liquidity_direction": "UNKNOWN", "liquidity_sweep_type": "UNKNOWN",
         "liquidity_confidence": 0.0, "liquidity_reason": "UNKNOWN",
         "buy_side_liquidity": None, "sell_side_liquidity": None,
+        "exposure_status": "DISABLED", "exposure_reason": "exposure nonaktif",
+        "exposure_confidence": 100.0, "exposure_gross_lots": 0.0,
+        "exposure_directional": {}, "exposure_currency": {},
+        "execution_status": "WAITING", "execution_reason": "belum ada eksekusi",
+        "execution_confidence": 0.0, "execution_records": 0,
+        "learning_status": "WAITING", "learning_reason": "menunggu performa",
+        "learning_confidence": 0.0, "learning_version": "baseline",
+        "central_status": "WAITING", "central_reason": "-",
+        "central_action": "WAIT", "central_confidence": 0.0,
         "multi_timeframe_status": "DISABLED",
         "multi_timeframe_reason": "konfirmasi multi-timeframe nonaktif",
         "anomaly_status": "UNKNOWN", "anomaly_reason": "-",
@@ -858,6 +871,15 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
             ("Batas floating loss TREND", settings.trend_max_floating_loss),
             ("Batas global emergency floating loss",
              settings.global_emergency_floating_loss)):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0):
+            raise ValueError(f"{label} harus angka >= 0")
+    if not isinstance(settings.exposure_enabled, bool):
+        raise ValueError("Pengaturan exposure harus bernilai ya/tidak")
+    for label, value in (
+            ("Batas exposure arah", settings.max_directional_exposure_lots),
+            ("Batas exposure mata uang", settings.max_currency_exposure_lots),
+            ("Batas exposure terkorelasi", settings.max_correlated_exposure_lots)):
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value) or value < 0):
             raise ValueError(f"{label} harus angka >= 0")
@@ -2041,6 +2063,7 @@ class PulseEngine(threading.Thread):
         self._last_analytics_decision_key = None
         self._last_performance_report_msc = 0
         self._performance_report_refresh_lock = threading.Lock()
+        self._latest_performance_learning = None
 
     def _evaluate_news(self):
         return self.coordinator.news_intelligence_engine.evaluate(
@@ -2245,6 +2268,14 @@ class PulseEngine(threading.Thread):
                     report = analytics.performance_report(
                         account.login, account.server, CFG.magic, CFG.symbol,
                         CFG.broker_utc_offset_hours,
+                    )
+                    performance_learning = self.coordinator.evaluate_learning(report)
+                    self._latest_performance_learning = performance_learning
+                    self.shared.publish(
+                        learning_status=performance_learning.status,
+                        learning_reason=performance_learning.reason,
+                        learning_confidence=performance_learning.confidence,
+                        learning_version=performance_learning.version,
                     )
                     self.shared.publish(performance_report=report)
                 except (OSError, sqlite3.Error, TypeError, ValueError,
@@ -2911,6 +2942,36 @@ class PulseEngine(threading.Thread):
                 CFG.multi_timeframe_enabled,
             )
             entry_tp_multiplier = profile_tp_multiplier(entry_profile)
+            candidate_volume = 0.0
+            if side in ("BUY", "SELL") and atr_value is not None:
+                try:
+                    price = tick.ask if side == "BUY" else tick.bid
+                    _, _, sl_distance, _, _ = _entry_levels(
+                        side, price, info, tick, atr_value,
+                        entry_tp_multiplier,
+                        profile_sl_multiplier(entry_profile),
+                    )
+                    candidate_volume = calc_lot(
+                        info, sl_distance, price,
+                        price - sl_distance if side == "BUY"
+                        else price + sl_distance,
+                        mt5.ORDER_TYPE_BUY if side == "BUY"
+                        else mt5.ORDER_TYPE_SELL,
+                    )
+                except (TypeError, ValueError, ArithmeticError):
+                    candidate_volume = 0.0
+            exposure = self.coordinator.evaluate_exposure(
+                CFG.symbol,
+                side,
+                candidate_volume,
+                positions,
+                enabled=CFG.exposure_enabled,
+                max_directional_lots=CFG.max_directional_exposure_lots,
+                max_currency_lots=CFG.max_currency_exposure_lots,
+                max_correlated_lots=CFG.max_correlated_exposure_lots,
+            )
+            if exposure.status == "BLOCKED":
+                blocked.append(exposure.reason)
             spread_tp_ratio = None
             tp_distance = 0.0
             if atr_value is not None and side in ("BUY", "SELL"):
@@ -3062,6 +3123,41 @@ class PulseEngine(threading.Thread):
                 entry_score = decision.score
                 entry_components = decision.components
                 entry_stages = decision.stages
+                central_decision = self.coordinator.central_decide(
+                    direction=decision.direction or "NEUTRAL",
+                    entry_allowed=decision.allowed,
+                    entry_reason=decision.reason,
+                    engine_results={
+                        "market": market,
+                        "spread": spread_intelligence,
+                        "entry": decision,
+                        "risk": {"status": "BLOCKED" if halted else "ACTIVE",
+                                 "reason": halt_reason if halted else "risk gate lulus"},
+                        "anomaly": anomaly,
+                        "news": news_decision,
+                        "exposure": exposure,
+                        "multi_timeframe": multi_timeframe,
+                        "execution": self.coordinator.execution_summary(),
+                        "performance": (
+                            self._latest_performance_learning
+                            if self._latest_performance_learning is not None
+                            else {"status": "WAITING", "reason": "menunggu performa"}
+                        ),
+                    },
+                )
+                if central_decision.status == "BLOCKED":
+                    decision = type(decision)(
+                        "BLOCKED",
+                        decision.direction,
+                        decision.score,
+                        central_decision.reason,
+                        decision.components,
+                        dict(decision.stages),
+                    )
+                    entry_decision = decision.status
+                    entry_action = decision.action
+                    entry_reason = decision.reason
+                    entry_stages = decision.stages
                 if decision.status == "BLOCKED":
                     last_entry_signal = None
                     entry_status = f"DIBLOKIR: {decision.reason}"
@@ -3165,6 +3261,36 @@ class PulseEngine(threading.Thread):
                     def register_opened(result, opened_side, opened_atr,
                                         price, time_msc, request=None,
                                         volume=None):
+                        retcode = getattr(result, "retcode", None)
+                        partial = (
+                            retcode == getattr(
+                                mt5, "TRADE_RETCODE_DONE_PARTIAL", -1
+                            )
+                        )
+                        try:
+                            self.coordinator.record_execution(
+                                kind="ENTRY",
+                                status="PARTIAL" if partial else "DONE",
+                                symbol=CFG.symbol,
+                                side=opened_side,
+                                requested_price=float(
+                                    request.get("price", price)
+                                    if request else price
+                                ),
+                                actual_price=float(price),
+                                volume=float(volume or 0.0),
+                                retcode=(
+                                    retcode if isinstance(retcode, int)
+                                    else None
+                                ),
+                                latency_ms=float(
+                                    getattr(result, "_aventa_latency_ms", 0.0)
+                                ),
+                                point=float(info.point),
+                                reason="order entry terisi",
+                            )
+                        except (TypeError, ValueError, ArithmeticError):
+                            log.exception("Record Execution Intelligence gagal")
                         initial_risk = None
                         if request is not None and volume is not None:
                             try:
@@ -3329,6 +3455,7 @@ class PulseEngine(threading.Thread):
                             entry_action, entry_profile, market.regime,
                             entry_score, decision_reason,
                         )
+                execution_summary = self.coordinator.execution_summary()
                 engine_status = {
                     "market": "ACTIVE" if market.available else "WAITING",
                     "spread": spread_intelligence.status,
@@ -3351,6 +3478,22 @@ class PulseEngine(threading.Thread):
                         "ERROR" if news_decision.status == "NEWS DATA UNAVAILABLE"
                         else "BLOCKED" if news_decision.status == "TERHALANG"
                         else "ACTIVE" if news_decision.status == "AKTIF"
+                        else "WAITING"
+                    ),
+                    "mtf": (
+                        multi_timeframe.status if multi_timeframe is not None
+                        else "WAITING"
+                    ),
+                    "exposure": exposure.status,
+                    "execution": execution_summary["status"],
+                    "learning": (
+                        getattr(self._latest_performance_learning, "status", "WAITING")
+                        if self._latest_performance_learning is not None
+                        else "WAITING"
+                    ),
+                    "central": (
+                        central_decision.status
+                        if "central_decision" in locals()
                         else "WAITING"
                     ),
                 }
@@ -3402,6 +3545,52 @@ class PulseEngine(threading.Thread):
                     liquidity_reason=market.liquidity_reason,
                     buy_side_liquidity=market.buy_side_liquidity,
                     sell_side_liquidity=market.sell_side_liquidity,
+                    exposure_status=exposure.status,
+                    exposure_reason=exposure.reason,
+                    exposure_confidence=exposure.confidence,
+                    exposure_gross_lots=exposure.gross_lots,
+                    exposure_directional=exposure.directional_lots,
+                    exposure_currency=exposure.currency_lots,
+                    execution_status=(
+                        execution_summary["status"]
+                        if "execution_summary" in locals()
+                        else self.coordinator.execution_summary()["status"]
+                    ),
+                    execution_reason=(
+                        execution_summary["reason"]
+                        if "execution_summary" in locals()
+                        else self.coordinator.execution_summary()["reason"]
+                    ),
+                    execution_confidence=(
+                        execution_summary["confidence"]
+                        if "execution_summary" in locals()
+                        else self.coordinator.execution_summary()["confidence"]
+                    ),
+                    execution_records=(
+                        execution_summary["record_count"]
+                        if "execution_summary" in locals()
+                        else self.coordinator.execution_summary()["record_count"]
+                    ),
+                    central_status=(
+                        central_decision.status
+                        if "central_decision" in locals()
+                        else "WAITING"
+                    ),
+                    central_reason=(
+                        central_decision.reason
+                        if "central_decision" in locals()
+                        else "menunggu central decision"
+                    ),
+                    central_action=(
+                        central_decision.action
+                        if "central_decision" in locals()
+                        else "WAIT"
+                    ),
+                    central_confidence=(
+                        central_decision.confidence
+                        if "central_decision" in locals()
+                        else 0.0
+                    ),
                     anomaly_status=anomaly.status,
                     anomaly_reason=anomaly.reason,
                     trend_strength=market.trend_strength,

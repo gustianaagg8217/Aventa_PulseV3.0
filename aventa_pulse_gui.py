@@ -142,6 +142,10 @@ SETTINGS = [
         ("max_portfolio_risk_pct", "Maks risiko total sampai SL % (0=off)", "float"),
         ("consecutive_loss_limit", "Loss berturut-turut sebelum cooldown (0=off)", "int"),
         ("consecutive_loss_cooldown_sec", "Cooldown setelah loss beruntun (dtk)", "float"),
+        ("exposure_enabled", "Aktifkan exposure directional/currency/correlation", "bool"),
+        ("max_directional_exposure_lots", "Maks exposure arah per side (lot, 0=off)", "float"),
+        ("max_currency_exposure_lots", "Maks exposure mata uang (lot, 0=off)", "float"),
+        ("max_correlated_exposure_lots", "Maks exposure terkorelasi (lot, 0=off)", "float"),
         ("close_all_profit", "Close All Profit/Basket (mata uang akun, 0=off)", "float"),
         ("session_start_hour", "Sesi mulai (jam server)", "int"),
         ("session_end_hour", "Sesi selesai (jam server)", "int"),
@@ -211,6 +215,7 @@ ENGINE_STATUS_LABELS = {
     "HALTED": "TERHALANG",
     "NEWS DATA UNAVAILABLE": "ERROR",
     "GANGGUAN": "ERROR",
+    "DISABLED": "NONAKTIF",
 }
 
 ENGINE_CARDS = (
@@ -222,6 +227,14 @@ ENGINE_CARDS = (
     ("false_breakout", "ENGINE 6 · FALSE BREAKOUT"),
     ("news", "ENGINE 7 · NEWS INTELLIGENCE"),
     ("analytics", "ENGINE 8 · PERFORMANCE INTELLIGENCE"),
+    ("mtf", "ENGINE 9 · MULTI-TIMEFRAME"),
+    ("exposure", "ENGINE 10 · EXPOSURE INTELLIGENCE"),
+    ("execution", "ENGINE 11 · EXECUTION INTELLIGENCE"),
+    ("central", "ENGINE 12 · CENTRAL DECISION"),
+    ("mtf", "ENGINE 9 · MULTI-TIMEFRAME"),
+    ("exposure", "ENGINE 10 · EXPOSURE INTELLIGENCE"),
+    ("execution", "ENGINE 11 · EXECUTION INTELLIGENCE"),
+    ("central", "ENGINE 12 · CENTRAL DECISION"),
 )
 
 
@@ -533,7 +546,7 @@ class App(ctk.CTk):
         inner.grid(row=0, column=0, sticky="nsew")
         for col in range(3):
             inner.grid_columnconfigure(col, weight=1, uniform="engine")
-        inner.grid_rowconfigure((0, 1, 2), weight=1)
+        inner.grid_rowconfigure((0, 1, 2, 3), weight=1)
 
         self.engine_cards = {}
         for index, (key, title) in enumerate(ENGINE_CARDS):
@@ -1137,6 +1150,14 @@ class App(ctk.CTk):
                 or not math.isfinite(vals["consecutive_loss_cooldown_sec"])
                 or vals["consecutive_loss_cooldown_sec"] <= 0):
             raise ValueError("Batas exposure atau consecutive loss tidak valid")
+        if (not isinstance(vals["exposure_enabled"], bool)
+                or any(not math.isfinite(vals[key]) or vals[key] < 0
+                       for key in (
+                           "max_directional_exposure_lots",
+                           "max_currency_exposure_lots",
+                           "max_correlated_exposure_lots",
+                       ))):
+            raise ValueError("Pengaturan exposure intelligence tidak valid")
         if (vals["news_data_required"] and not vals["news_filter_enabled"]
                 or not 0 <= vals["news_pre_block_minutes"] <= 1440
                 or not 0 <= vals["news_post_block_minutes"] <= 1440
@@ -1615,10 +1636,34 @@ class App(ctk.CTk):
                 f"{profit_factor:.2f}" if profit_factor is not None
                 else f"{closed_deals} deal tutup · net {net_profit:+,.2f} · "
                      f"win {win_rate:.1f}% · PF —"
+            ) + (
+                f" · Learning {state.get('learning_status', 'WAITING')} "
+                f"{float(state.get('learning_confidence', 0.0)):,.0f}% "
+                f"v{state.get('learning_version', 'baseline')} · "
+                f"{state.get('learning_reason', '-')}"
             ),
             "news": (
                 f"{state.get('news_detail', 'Menunggu data kalender')} · "
                 f"filter {'aktif' if CFG.news_filter_enabled else 'nonaktif'}"
+            ),
+            "mtf": (
+                f"{state.get('multi_timeframe_status', 'WAITING')} · "
+                f"{state.get('multi_timeframe_reason', '-')}"
+            ),
+            "exposure": (
+                f"{state.get('exposure_status', 'DISABLED')} · "
+                f"gross {float(state.get('exposure_gross_lots', 0.0)):,.2f} lot · "
+                f"{state.get('exposure_reason', '-')}"
+            ),
+            "execution": (
+                f"{state.get('execution_status', 'WAITING')} · "
+                f"{int(state.get('execution_records', 0))} rekaman · "
+                f"{state.get('execution_reason', '-')}"
+            ),
+            "central": (
+                f"{state.get('central_action', 'WAIT')} · "
+                f"confidence {float(state.get('central_confidence', 0.0)):,.0f}% · "
+                f"{state.get('central_reason', '-')}"
             ),
         }
         statuses = state.get("engine_status", {})
