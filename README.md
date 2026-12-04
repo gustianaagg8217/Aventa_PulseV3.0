@@ -1028,6 +1028,9 @@ MT5 hanya dipisah bila satu jalur eksekusi dan pengelolaan posisi tetap terjaga.
   Multi-Timeframe, Exposure, Execution, dan Central Decision.
 - Setiap kartu menampilkan status dan detail ringkas; source of truth tetap
   state thread-safe `SharedState` pada `aventa_pulse.py`.
+- Tab **Mesin & Analitik** memakai `CTkScrollableFrame` vertikal agar seluruh
+  kartu engine dan ringkasan performa tetap dapat diakses pada jendela yang
+  lebih pendek.
 
 ### Hasil validasi PHASE 4–9
 

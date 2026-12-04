@@ -539,10 +539,15 @@ class App(ctk.CTk):
         self.equity_chart.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 12))
 
     def _build_engine_analytics(self, tab):
-        tab.grid_rowconfigure(0, weight=3)
-        tab.grid_rowconfigure(1, weight=2)
-        tab.grid_columnconfigure(0, weight=1)
-        inner = ctk.CTkFrame(tab, fg_color="transparent")
+        scroll = ctk.CTkScrollableFrame(
+            tab,
+            fg_color="transparent",
+        )
+        scroll.grid(row=0, column=0, sticky="nsew")
+        scroll.grid_rowconfigure(0, weight=3)
+        scroll.grid_rowconfigure(1, weight=2)
+        scroll.grid_columnconfigure(0, weight=1)
+        inner = ctk.CTkFrame(scroll, fg_color="transparent")
         inner.grid(row=0, column=0, sticky="nsew")
         for col in range(3):
             inner.grid_columnconfigure(col, weight=1, uniform="engine")
@@ -579,7 +584,7 @@ class App(ctk.CTk):
             self.engine_cards[key] = {"status": status, "detail": detail}
 
         analytics = ctk.CTkFrame(
-            tab, fg_color=PANEL, corner_radius=14,
+            scroll, fg_color=PANEL, corner_radius=14,
             border_width=1, border_color=BORDER,
         )
         analytics.grid(row=1, column=0, sticky="nsew", padx=8, pady=8)
