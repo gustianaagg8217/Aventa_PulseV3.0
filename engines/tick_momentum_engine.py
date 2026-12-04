@@ -31,6 +31,9 @@ class TickMomentumEngine:
     def push(self, tick) -> None:
         self.mid.append((tick.bid + tick.ask) / 2.0)
 
+    def reset(self) -> None:
+        self.mid.clear()
+
     def evaluate(self, point: float, min_move_points=None,
                  min_tick_ratio=None) -> MomentumResult:
         if not math.isfinite(point) or point <= 0:

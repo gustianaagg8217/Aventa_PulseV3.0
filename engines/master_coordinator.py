@@ -1,5 +1,9 @@
 from typing import Callable, Dict, List, Optional
 
+from engines.anomaly_detection_engine import (
+    AnomalyDetectionEngine,
+    AnomalyResult,
+)
 from engines.adaptive_entry_engine import AdaptiveEntryDecision, AdaptiveEntryEngine
 from engines.intelligent_exit_engine import ExitDecision, IntelligentExitEngine
 from engines.market_intelligence_engine import MarketIntelligenceEngine, MarketResult
@@ -25,6 +29,7 @@ class MasterEngineCoordinator:
         self.news_intelligence_engine = NewsIntelligenceEngine()
         self.risk_management_engine = RiskManagementEngine()
         self.performance_analytics_engine = PerformanceAnalyticsEngine()
+        self.anomaly_detection_engine = AnomalyDetectionEngine()
 
     def set_momentum_engine(self, engine: TickMomentumEngine) -> None:
         self.momentum_engine = engine
@@ -33,6 +38,17 @@ class MasterEngineCoordinator:
         if self.momentum_engine is None:
             raise RuntimeError("Tick Momentum Engine belum diinisialisasi")
         self.momentum_engine.push(tick)
+
+    def reset_momentum(self) -> None:
+        if self.momentum_engine is None:
+            raise RuntimeError("Tick Momentum Engine belum diinisialisasi")
+        self.momentum_engine.reset()
+
+    def evaluate_anomaly(self, *args, **kwargs) -> AnomalyResult:
+        return self.anomaly_detection_engine.evaluate(*args, **kwargs)
+
+    def include_spread_anomaly(self, result: AnomalyResult, spread) -> AnomalyResult:
+        return self.anomaly_detection_engine.include_spread(result, spread)
 
     def evaluate_momentum(self, point: float, min_move_points: float,
                           min_tick_ratio: float) -> MomentumResult:

@@ -684,8 +684,8 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 > PHASE 0 untuk spesifikasi arsitektur lanjutan selesai. Audit ini hanya
 > memperbarui dokumentasi; source code belum diubah. Delapan sistem intelligence
-> dari revisi sebelumnya tetap dipertahankan. Rencana PHASE 1-10 di bawah
-> menunggu persetujuan sebelum implementasi.
+> dari revisi sebelumnya tetap dipertahankan. Rencana PHASE 1-10 telah disetujui;
+> PHASE 1 dan PHASE 2 kini selesai diterapkan.
 
 ### 1. Arsitektur proyek saat ini
 
@@ -806,9 +806,9 @@ engine; koordinasi final dan sebagian gate masih berada di core.
 
 | Phase | Cakupan |
 |---|---|
-| 0 | Audit arsitektur - selesai; menunggu persetujuan rencana. |
-| 1 | Pipeline data, validasi freshness, cache, kontrak hasil, dan sinkronisasi timeframe. |
-| 2 | Perluas market intelligence: regime, struktur, liquidity, dan anomaly. |
+| 0 | Audit arsitektur - selesai; rencana implementasi disetujui. |
+| 1 | Pipeline data, validasi freshness, cache, kontrak hasil, dan sinkronisasi timeframe - selesai. |
+| 2 | Perluas market intelligence: regime, struktur, liquidity, dan anomaly - selesai. |
 | 3 | Multi-timeframe, selector strategi, false-breakout, dan adaptive entry. |
 | 4 | Exit/risk, termasuk correlation exposure dengan fail-closed pada data tidak cukup. |
 | 5 | Satukan jalur eksekusi tanpa menghilangkan guard atau perilaku order lama. |
@@ -888,3 +888,49 @@ MT5 hanya dipisah bila satu jalur eksekusi dan pengelolaan posisi tetap terjaga.
   Multi-Timeframe belum diaktifkan; integrasinya berada pada PHASE 3.
 - Tidak ada koneksi MT5 live, pengiriman order, atau perubahan parameter
   trading selama PHASE 1.
+
+## AVENTA PULSE 3.0 - PHASE 2 selesai
+
+> Market Intelligence kini menggabungkan struktur pasar, liquidity sweep, dan
+> anomaly detection. Anomaly menjadi veto untuk entry baru; pengelolaan posisi
+> terbuka tetap mengikuti alur sebelumnya.
+
+### Perubahan yang diterapkan
+
+- `engines/market_structure.py`
+  - Menganalisis HH/HL/LH/LL, BOS/CHoCH, arah struktur, serta level support dan
+    resistance menggunakan candle tertutup dan toleransi berbasis ATR.
+  - Mengembalikan status UNKNOWN jika candle/ATR tidak cukup atau tidak valid.
+- `engines/liquidity_intelligence_engine.py`
+  - Mengidentifikasi equal-high/equal-low pools serta sweep yang menembus level,
+    ditutup kembali melewati level, dan mendapat konfirmasi harga atau momentum.
+- `engines/market_intelligence_engine.py`
+  - Menyediakan hasil struktur dan liquidity bersama hasil market yang sudah
+    ada, dengan nilai default agar pemanggil lama tetap kompatibel.
+- `engines/adaptive_entry_engine.py`
+  - Memveto entry jika CHoCH atau liquidity sweep ber-confidence minimal 75%
+    berlawanan dengan sinyal momentum.
+- `engines/anomaly_detection_engine.py` dan `engines/master_coordinator.py`
+  - Menggabungkan anomaly data/pasar dengan hasil Spread Intelligence.
+  - Ambang internal: tick stale atau gap lebih dari 30 detik, volatilitas lebih
+    dari 2.5x baseline ATR, dan price spike lebih dari 3 ATR.
+- `aventa_pulse.py`
+  - Mereset buffer momentum setelah gap tick panjang dan menerapkan anomaly gate
+    setelah hasil spread tersedia, sehingga tidak membaca hasil spread yang
+    belum dihitung atau tertinggal dari tick sebelumnya.
+  - Tetap menjalankan pengelolaan posisi sebelum gate entry; anomaly tidak
+    memicu penutupan posisi.
+- `tests/test_advanced_market_intelligence.py`
+  - Menguji struktur/CHoCH, liquidity sweep, integrasi veto entry, price spike,
+    tick stale/gap, volatilitas ekstrem, dan penggabungan spread anomaly.
+
+### Batasan dan validasi
+
+- Ambang struktur: toleransi 0.1 ATR dan jarak minimum level 0.2 ATR. Ambang
+  liquidity: equal-level 0.15 ATR dan penetrasi sweep minimum 0.05 ATR.
+- Umur tick dibandingkan dengan jam lokal host; perbedaan jam host dan timestamp
+  broker dapat memengaruhi klasifikasi stale dan perlu dipantau pada pengujian
+  demo.
+- Suite penuh: **137 tes lulus**; kompilasi `aventa_pulse.py`, `engines/`, dan
+  `tests/` berhasil.
+- Validasi tidak menghubungkan MT5 live/demo dan tidak mengirim order broker.

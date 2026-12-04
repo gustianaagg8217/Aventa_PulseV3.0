@@ -45,6 +45,8 @@ class AdaptiveEntryEngine:
     # batas LOW/HIGH (di luar batas itu entry sudah diblokir keras).
     VOL_IDEAL_LOW = 0.80
     VOL_IDEAL_HIGH = 1.40
+    STRUCTURE_CONFLICT_CONFIDENCE = 75.0
+    LIQUIDITY_CONFLICT_CONFIDENCE = 75.0
 
     def evaluate(self, momentum: MomentumResult, market: MarketResult,
                  blocking_reasons: List[str], minimum_score: float,
@@ -61,6 +63,7 @@ class AdaptiveEntryEngine:
             "trend_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "momentum_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "structure_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "liquidity_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "execution_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "risk_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "final": {"status": "WAITING", "reason": "belum diputuskan"},
@@ -255,10 +258,106 @@ class AdaptiveEntryEngine:
                 "BLOCKED", momentum.signal, score,
                 stages["structure_validation"]["reason"], components, stages,
             )
+        if (market.structure_status == "ACTIVE"
+                and market.structure_choch
+                and market.structure_choch_direction in ("BUY", "SELL")):
+            if (not math.isfinite(market.structure_confidence)
+                    or not 0 <= market.structure_confidence <= 100):
+                stages["structure_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": "confidence Change of Character tidak valid",
+                }
+                stages["final"] = {
+                    "status": "REJECT",
+                    "reason": stages["structure_validation"]["reason"],
+                }
+                return AdaptiveEntryDecision(
+                    "BLOCKED", momentum.signal, score,
+                    stages["structure_validation"]["reason"], components, stages,
+                )
+            if (market.structure_confidence
+                    >= self.STRUCTURE_CONFLICT_CONFIDENCE
+                    and market.structure_choch_direction != momentum.signal):
+                stages["structure_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": (
+                        f"CHoCH {market.structure_choch_direction} "
+                        f"bertentangan dengan momentum {momentum.signal}"
+                    ),
+                }
+                stages["final"] = {
+                    "status": "REJECT",
+                    "reason": stages["structure_validation"]["reason"],
+                }
+                return AdaptiveEntryDecision(
+                    "BLOCKED", momentum.signal, score,
+                    stages["structure_validation"]["reason"], components, stages,
+                )
         stages["structure_validation"] = {
-            "status": "PASS",
-            "reason": f"struktur {market.structure_direction}",
+            "status": (
+                "PASS" if market.structure_status == "ACTIVE" else "UNKNOWN"
+            ),
+            "reason": (
+                f"{market.structure_label} / {market.structure_direction} · "
+                f"{market.structure_reason}"
+                if market.structure_status == "ACTIVE"
+                else f"struktur {market.structure_direction}; data detail UNKNOWN"
+            ),
         }
+        if market.liquidity_status == "ACTIVE" and market.liquidity_sweep:
+            if (not math.isfinite(market.liquidity_confidence)
+                    or not 0 <= market.liquidity_confidence <= 100):
+                stages["liquidity_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": "confidence liquidity sweep tidak valid",
+                }
+                stages["final"] = {
+                    "status": "REJECT",
+                    "reason": stages["liquidity_validation"]["reason"],
+                }
+                return AdaptiveEntryDecision(
+                    "BLOCKED", momentum.signal, score,
+                    stages["liquidity_validation"]["reason"], components, stages,
+                )
+            if market.liquidity_direction not in ("BUY", "SELL"):
+                stages["liquidity_validation"] = {
+                    "status": "UNKNOWN",
+                    "reason": market.liquidity_reason,
+                }
+            elif (market.liquidity_confidence
+                  >= self.LIQUIDITY_CONFLICT_CONFIDENCE
+                  and market.liquidity_direction != momentum.signal):
+                stages["liquidity_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": (
+                        f"liquidity sweep {market.liquidity_direction} "
+                        f"(confidence {market.liquidity_confidence:.0f}%) "
+                        f"bertentangan dengan momentum {momentum.signal}"
+                    ),
+                }
+                stages["final"] = {
+                    "status": "REJECT",
+                    "reason": stages["liquidity_validation"]["reason"],
+                }
+                return AdaptiveEntryDecision(
+                    "BLOCKED", momentum.signal, score,
+                    stages["liquidity_validation"]["reason"], components, stages,
+                )
+            else:
+                stages["liquidity_validation"] = {
+                    "status": "PASS",
+                    "reason": market.liquidity_reason,
+                }
+        elif market.liquidity_status == "ACTIVE":
+            stages["liquidity_validation"] = {
+                "status": "PASS",
+                "reason": market.liquidity_reason,
+            }
+        else:
+            stages["liquidity_validation"] = {
+                "status": "UNKNOWN",
+                "reason": market.liquidity_reason,
+            }
         if max_extension_atr < 0 or not math.isfinite(max_extension_atr):
             stages["execution_validation"] = {
                 "status": "BLOCKED", "reason": "batas entry extension tidak valid"

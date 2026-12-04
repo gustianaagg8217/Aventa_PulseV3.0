@@ -369,6 +369,16 @@ def _default_state() -> dict:
         "market_regime": "UNKNOWN", "market_confidence": 0.0,
         "market_reason": "-", "false_breakout_confidence": 0.0,
         "false_breakout_reason": "UNKNOWN",
+        "structure_status": "UNKNOWN", "structure_label": "UNKNOWN",
+        "structure_bos": False, "structure_choch": False,
+        "structure_choch_direction": "UNKNOWN",
+        "structure_support": None, "structure_resistance": None,
+        "structure_confidence": 0.0, "structure_reason": "UNKNOWN",
+        "liquidity_status": "UNKNOWN", "liquidity_sweep": False,
+        "liquidity_direction": "UNKNOWN", "liquidity_sweep_type": "UNKNOWN",
+        "liquidity_confidence": 0.0, "liquidity_reason": "UNKNOWN",
+        "buy_side_liquidity": None, "sell_side_liquidity": None,
+        "anomaly_status": "UNKNOWN", "anomaly_reason": "-",
         "spread_status": "MENUNGGU", "spread_reason": "-",
         "spread_average": 0.0, "spread_maximum": 0.0,
         "spread_atr_ratio": 0.0, "spread_tp_ratio": 0.0,
@@ -2462,6 +2472,7 @@ class PulseEngine(threading.Thread):
 
         last_msc = 0
         last_tick_error = None
+        last_anomaly_signature = None
         tick_missing_since = None
         last_trade_ts = 0.0
         trade_times = deque()
@@ -2587,6 +2598,11 @@ class PulseEngine(threading.Thread):
                     last_pub = now
                 time.sleep(CFG.loop_sleep)
                 continue
+            tick_gap_ms = tick.time_msc - last_msc if last_msc else None
+            if (tick_gap_ms is not None
+                    and (tick_gap_ms <= 0 or tick_gap_ms
+                         > self.coordinator.anomaly_detection_engine.MAX_TICK_GAP_MS)):
+                self.coordinator.reset_momentum()
             last_msc = tick.time_msc
             self.coordinator.push_tick(tick)
             momentum = self.coordinator.evaluate_momentum(
@@ -2625,6 +2641,13 @@ class PulseEngine(threading.Thread):
             )
             market = self.coordinator.analyze_market(
                 market_rates, CFG.atr_period, momentum.signal or "NEUTRAL"
+            )
+            anomaly = self.coordinator.evaluate_anomaly(
+                CFG.symbol,
+                tick,
+                market,
+                now_msc=int(time.time() * 1000),
+                tick_gap_ms=tick_gap_ms,
             )
             refreshed_info, managed_positions = self._positions_or_reconnect(
                 expected_login, expected_server
@@ -2879,6 +2902,25 @@ class PulseEngine(threading.Thread):
                 CFG.spread_average_multiplier,
                 CFG.spread_anomaly_ratio,
             )
+            anomaly = self.coordinator.include_spread_anomaly(
+                anomaly, spread_intelligence
+            )
+            if anomaly.blocks_entry:
+                anomaly_signature = (anomaly.status, anomaly.reason)
+                if anomaly_signature != last_anomaly_signature:
+                    log.warning(
+                        "[ANOMALY] entry diblokir | %s", anomaly.reason
+                    )
+                last_anomaly_signature = anomaly_signature
+            else:
+                if last_anomaly_signature is not None:
+                    log.info("[ANOMALY] kondisi kembali normal")
+                last_anomaly_signature = None
+            if (anomaly.blocks_entry
+                    and (spread_intelligence.allowed
+                         or not (spread_intelligence.anomaly
+                                 or spread_intelligence.spike))):
+                blocked.append(anomaly.reason)
             spread_tp_ratio = (
                 spread_intelligence.tp_ratio
                 if math.isfinite(spread_intelligence.tp_ratio)
@@ -3303,6 +3345,25 @@ class PulseEngine(threading.Thread):
                     market_regime=market.regime,
                     market_confidence=market.confidence,
                     market_reason=market.reason,
+                    structure_status=market.structure_status,
+                    structure_label=market.structure_label,
+                    structure_bos=market.structure_bos,
+                    structure_choch=market.structure_choch,
+                    structure_choch_direction=market.structure_choch_direction,
+                    structure_support=market.structure_support,
+                    structure_resistance=market.structure_resistance,
+                    structure_confidence=market.structure_confidence,
+                    structure_reason=market.structure_reason,
+                    liquidity_status=market.liquidity_status,
+                    liquidity_sweep=market.liquidity_sweep,
+                    liquidity_direction=market.liquidity_direction,
+                    liquidity_sweep_type=market.liquidity_sweep_type,
+                    liquidity_confidence=market.liquidity_confidence,
+                    liquidity_reason=market.liquidity_reason,
+                    buy_side_liquidity=market.buy_side_liquidity,
+                    sell_side_liquidity=market.sell_side_liquidity,
+                    anomaly_status=anomaly.status,
+                    anomaly_reason=anomaly.reason,
                     trend_strength=market.trend_strength,
                     volatility_level=market.volatility_level,
                     reversal_warning=market.reversal_warning,

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from collections import deque
 import math
+from typing import Optional
 
 from engines.indicators import (
     adx,
@@ -10,6 +11,10 @@ from engines.indicators import (
     rsi,
     wilder_atr_series,
 )
+from engines.liquidity_intelligence_engine import (
+    LiquidityIntelligenceEngine,
+)
+from engines.market_structure import MarketStructureAnalyzer
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,23 @@ class MarketResult:
     false_breakout_reason: str = "UNKNOWN"
     fast_ema_value: float = 0.0
     last_close: float = 0.0
+    structure_status: str = "UNKNOWN"
+    structure_label: str = "UNKNOWN"
+    structure_bos: bool = False
+    structure_choch: bool = False
+    structure_choch_direction: str = "UNKNOWN"
+    structure_support: Optional[float] = None
+    structure_resistance: Optional[float] = None
+    structure_confidence: float = 0.0
+    structure_reason: str = "UNKNOWN"
+    liquidity_status: str = "UNKNOWN"
+    liquidity_sweep: bool = False
+    liquidity_direction: str = "UNKNOWN"
+    liquidity_sweep_type: str = "UNKNOWN"
+    liquidity_confidence: float = 0.0
+    liquidity_reason: str = "UNKNOWN"
+    buy_side_liquidity: Optional[float] = None
+    sell_side_liquidity: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +87,8 @@ class MarketIntelligenceEngine:
         self._candidate_regime = "UNKNOWN"
         self._candidate_count = 0
         self._recent_spreads = deque(maxlen=60)
+        self.structure_engine = MarketStructureAnalyzer()
+        self.liquidity_engine = LiquidityIntelligenceEngine()
 
     def analyze(self, rates, atr_period=14,
                 momentum_signal: str = "NEUTRAL") -> MarketResult:
@@ -114,8 +138,17 @@ class MarketIntelligenceEngine:
             "HIGH" if volatility_ratio > self.HIGH_VOLATILITY_RATIO else
             "MODERATE"
         )
-        structure_direction, false_breakout, false_breakout_direction = (
+        legacy_structure_direction, false_breakout, false_breakout_direction = (
             self._market_structure(bars)
+        )
+        structure_result = self.structure_engine.analyze(bars, current_atr)
+        liquidity_result = self.liquidity_engine.analyze(
+            bars, current_atr, structure_result, momentum_signal
+        )
+        structure_direction = (
+            structure_result.direction if structure_result.available
+            and structure_result.direction in ("BUY", "SELL")
+            else legacy_structure_direction
         )
         reversal_warning = (
             (direction == "BUY" and rsi_value >= 70)
@@ -177,6 +210,10 @@ class MarketIntelligenceEngine:
                 reason = "RSI atau momentum menunjukkan potensi pembalikan"
             else:
                 reason = f"ADX {adx_value:.1f} menunjukkan trend lemah"
+        if structure_result.available and structure_result.choch:
+            reason = f"{reason}; {structure_result.reason}"
+        if liquidity_result.sweep_detected:
+            reason = f"{reason}; {liquidity_result.reason}"
         return MarketResult(
             available=all(math.isfinite(value) for value in (
                 current_atr, adx_value, rsi_value, quality
@@ -201,6 +238,25 @@ class MarketIntelligenceEngine:
             false_breakout_reason=false_reason,
             fast_ema_value=fast_ema,
             last_close=last_close,
+            structure_status=(
+                "ACTIVE" if structure_result.available else "UNKNOWN"
+            ),
+            structure_label=structure_result.structure,
+            structure_bos=structure_result.bos,
+            structure_choch=structure_result.choch,
+            structure_choch_direction=structure_result.choch_direction,
+            structure_support=structure_result.support,
+            structure_resistance=structure_result.resistance,
+            structure_confidence=structure_result.confidence,
+            structure_reason=structure_result.reason,
+            liquidity_status=liquidity_result.status,
+            liquidity_sweep=liquidity_result.sweep_detected,
+            liquidity_direction=liquidity_result.sweep_direction,
+            liquidity_sweep_type=liquidity_result.sweep_type,
+            liquidity_confidence=liquidity_result.confidence,
+            liquidity_reason=liquidity_result.reason,
+            buy_side_liquidity=liquidity_result.buy_side_liquidity,
+            sell_side_liquidity=liquidity_result.sell_side_liquidity,
         )
 
     def _market_structure(self, bars):
