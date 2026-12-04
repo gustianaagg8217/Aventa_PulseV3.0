@@ -850,3 +850,41 @@ tests/
 yang dipanggil engine pemilik, bukan duplikasi engine keputusan. Pertahankan
 `master_coordinator.py` sebagai façade kompatibel selama migrasi; modul core
 MT5 hanya dipisah bila satu jalur eksekusi dan pengelolaan posisi tetap terjaga.
+
+## AVENTA PULSE 3.0 - PHASE 1 selesai
+
+> Data pipeline reusable telah ditambahkan dan diintegrasikan pada validasi tick
+> serta pengambilan candle/ATR. Perilaku strategi dan parameter live tidak diubah.
+
+### Perubahan yang diterapkan
+
+- `engines/data_pipeline/market_data.py`
+  - Menambahkan `MarketDataValidator` untuk timestamp/quote tick dan candle OHLC,
+    jumlah data minimum, urutan waktu, serta penolakan candle duplikat/malformed.
+  - Menambahkan `TickDataManager` thread-safe untuk menyimpan tick valid terbaru.
+  - Menambahkan `HistoricalDataManager` dan `CandleDataManager`; candle tertutup
+    divalidasi dan dicache berdasarkan symbol, timeframe, periode, dan bucket bar.
+    Data yang tidak tersedia dicoba kembali setelah jeda 5 detik, bukan dianggap
+    normal atau disajikan sebagai data valid.
+  - Menambahkan `IndicatorCache` terbatas; hasil UNKNOWN (`None`) tidak disimpan,
+    sehingga data valid berikutnya dapat dihitung ulang.
+  - Menambahkan `MultiTimeframeDataSynchronizer` yang memeriksa candle tertutup,
+    alignment, data masa depan, kesegaran, dan jarak waktu antar-timeframe.
+- `aventa_pulse.py`
+  - `PulseEngine` memakai satu `MarketDataPipeline`; tick malformed tidak
+    diteruskan ke momentum/keputusan.
+  - `ATRTracker` menggunakan cache candle dan cache indikator bersama untuk
+    mencegah pemanggilan rates dan kalkulasi ATR berulang dalam bucket bar yang
+    sama. API `calculate_atr` dan aturan trading lama tetap dipertahankan.
+- `tests/test_market_data_pipeline.py`
+  - Menguji validasi tick/candle, cache per bar dan retry data hilang, cache
+    indikator, integrasi ATRTracker, serta penolakan timeframe stale/belum tutup.
+
+### Batasan dan validasi
+
+- Suite penuh: **128 tes lulus**; kompilasi `aventa_pulse.py`, `engines/`, dan
+  `tests/` berhasil.
+- Synchronizer sudah tersedia sebagai subsystem reusable, tetapi keputusan
+  Multi-Timeframe belum diaktifkan; integrasinya berada pada PHASE 3.
+- Tidak ada koneksi MT5 live, pengiriman order, atau perubahan parameter
+  trading selama PHASE 1.

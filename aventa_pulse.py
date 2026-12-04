@@ -31,6 +31,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from pathlib import Path
 
 import MetaTrader5 as mt5
+from engines.data_pipeline import MarketDataPipeline
 from engines.indicators import bars_from_rates, wilder_atr
 from engines.master_coordinator import MasterEngineCoordinator
 from engines.intelligent_exit_engine import (
@@ -630,39 +631,34 @@ def calculate_atr(symbol: str, timeframe: str, period: int):
 class ATRTracker:
     """Refresh ATR once per configured timeframe bar; retry unavailable data."""
 
-    def __init__(self):
-        self._cache_key = None
+    def __init__(self, data_pipeline=None):
+        self.data_pipeline = data_pipeline or MarketDataPipeline()
         self._atr = None
-        self._rates = None
-        self._last_attempt = 0.0
 
     def get_rates(self, symbol: str, timeframe: str, period: int, tick_time: int):
         if timeframe not in ATR_TIMEFRAMES:
             raise ValueError(f"Timeframe ATR tidak didukung: {timeframe}")
-        seconds = {"M1": 60, "M5": 300, "M15": 900}[timeframe]
-        cache_key = (symbol, timeframe, period, int(tick_time) // seconds)
-        now = time.monotonic()
-        if cache_key == self._cache_key:
-            if self._rates is not None:
-                return self._rates
-            if now - self._last_attempt < 5:
-                return None
-
-        self._cache_key = cache_key
-        self._last_attempt = now
-        self._rates = mt5.copy_rates_from_pos(
-            symbol, ATR_TIMEFRAMES[timeframe], 1, period + 100
+        return self.data_pipeline.candles.get_closed_rates(
+            symbol, timeframe, period, tick_time,
+            lambda: mt5.copy_rates_from_pos(
+                symbol, ATR_TIMEFRAMES[timeframe], 1, period + 100
+            ),
         )
-        if self._rates is None or len(self._rates) < period + 1:
-            self._rates = None
-            log.warning("ATR belum valid/tersedia | symbol=%s timeframe=%s period=%s",
-                        symbol, timeframe, period)
-        return self._rates
 
     def get(self, symbol: str, timeframe: str, period: int, tick_time: int):
         rates = self.get_rates(symbol, timeframe, period, tick_time)
-        atr = wilder_atr(bars_from_rates(rates), period) if rates is not None else None
-        self._atr = atr if atr is not None and math.isfinite(atr) and atr > 0 else None
+        seconds = {"M1": 60, "M5": 300, "M15": 900}[timeframe]
+        key = (symbol, timeframe, period, int(tick_time) // seconds)
+        atr = self.data_pipeline.indicators.get_or_compute(
+            key,
+            lambda: (
+                wilder_atr(bars_from_rates(rates), period)
+                if rates is not None else None
+            ),
+        )
+        self._atr = (
+            atr if atr is not None and math.isfinite(atr) and atr > 0 else None
+        )
         return self._atr
 
 
@@ -2010,7 +2006,8 @@ class PulseEngine(threading.Thread):
         self.stop_evt = threading.Event()
         self.protected = set()
         self.last_positions = []
-        self.atr_tracker = ATRTracker()
+        self.market_data_pipeline = MarketDataPipeline()
+        self.atr_tracker = ATRTracker(self.market_data_pipeline)
         self.coordinator = MasterEngineCoordinator()
         self.position_atr_registry = PositionATRRegistry(POSITION_STATE_FILE)
         self.position_profile: dict = {}
@@ -2464,6 +2461,7 @@ class PulseEngine(threading.Thread):
                    ))
 
         last_msc = 0
+        last_tick_error = None
         tick_missing_since = None
         last_trade_ts = 0.0
         trade_times = deque()
@@ -2553,6 +2551,20 @@ class PulseEngine(threading.Thread):
                     tick_missing_since = time.monotonic()
             else:
                 tick_missing_since = None
+            if tick is not None:
+                try:
+                    self.market_data_pipeline.ticks.record(CFG.symbol, tick)
+                except ValueError as exc:
+                    tick_error = str(exc)
+                    if tick_error != last_tick_error:
+                        log.warning(
+                            "Tick tidak valid; data tidak diteruskan ke engine: %s",
+                            tick_error,
+                        )
+                    last_tick_error = tick_error
+                    tick = None
+                else:
+                    last_tick_error = None
             if tick is None or tick.time_msc == last_msc:
                 now = time.time()
                 if now - last_progress >= CFG.progress_interval_sec:
