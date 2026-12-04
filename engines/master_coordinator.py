@@ -7,6 +7,10 @@ from engines.anomaly_detection_engine import (
 from engines.adaptive_entry_engine import AdaptiveEntryDecision, AdaptiveEntryEngine
 from engines.intelligent_exit_engine import ExitDecision, IntelligentExitEngine
 from engines.market_intelligence_engine import MarketIntelligenceEngine, MarketResult
+from engines.multi_timeframe_engine import (
+    MultiTimeframeEngine,
+    MultiTimeframeResult,
+)
 from engines.news_intelligence_engine import NewsIntelligenceEngine
 from engines.performance_analytics_engine import PerformanceAnalyticsEngine
 from engines.risk_management_engine import (
@@ -24,6 +28,7 @@ class MasterEngineCoordinator:
     def __init__(self):
         self.momentum_engine = None
         self.market_engine = MarketIntelligenceEngine()
+        self.multi_timeframe_engine = MultiTimeframeEngine()
         self.adaptive_entry_engine = AdaptiveEntryEngine()
         self.intelligent_exit_engine = IntelligentExitEngine()
         self.news_intelligence_engine = NewsIntelligenceEngine()
@@ -64,6 +69,14 @@ class MasterEngineCoordinator:
             rates, atr_period, momentum_signal
         )
 
+    def analyze_multi_timeframe(
+        self, rates_by_timeframe, reference_time: float,
+        atr_period: int, signal: str,
+    ) -> MultiTimeframeResult:
+        return self.multi_timeframe_engine.evaluate(
+            rates_by_timeframe, reference_time, atr_period, signal
+        )
+
     def analyze_spread(self, *args, **kwargs):
         return self.market_engine.analyze_spread(*args, **kwargs)
 
@@ -94,12 +107,15 @@ class MasterEngineCoordinator:
                    current_price: Optional[float] = None,
                    max_extension_atr: float = 0.0,
                    minimum_momentum_confidence: float = 0.0,
-                   risk_blocking_reasons: Optional[List[str]] = None
+                   risk_blocking_reasons: Optional[List[str]] = None,
+                   multi_timeframe: Optional[MultiTimeframeResult] = None,
+                   require_multi_timeframe: bool = False,
                    ) -> AdaptiveEntryDecision:
         return self.adaptive_entry_engine.evaluate(
             momentum, market, blocking_reasons, minimum_score, weights,
             neutral_min_adx, current_price, max_extension_atr,
             minimum_momentum_confidence, risk_blocking_reasons,
+            multi_timeframe, require_multi_timeframe,
         )
 
     def execute_entry(self, decision: AdaptiveEntryDecision,

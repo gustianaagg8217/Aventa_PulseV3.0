@@ -34,6 +34,7 @@ import MetaTrader5 as mt5
 from engines.data_pipeline import MarketDataPipeline
 from engines.indicators import bars_from_rates, wilder_atr
 from engines.master_coordinator import MasterEngineCoordinator
+from engines.strategy_selector import StrategySelector
 from engines.intelligent_exit_engine import (
     IntelligentExitEngine,
     PositionATRRegistry,
@@ -79,6 +80,7 @@ class Config:
     # Exit dinamis berbasis ATR (jarak dalam satuan harga symbol)
     atr_period: int = 14
     atr_timeframe: str = "M1"
+    multi_timeframe_enabled: bool = False
     sl_atr_multiplier: float = 1.5
     tp_atr_multiplier: float = 2.25
     be_atr_multiplier: float = 1.0
@@ -378,6 +380,8 @@ def _default_state() -> dict:
         "liquidity_direction": "UNKNOWN", "liquidity_sweep_type": "UNKNOWN",
         "liquidity_confidence": 0.0, "liquidity_reason": "UNKNOWN",
         "buy_side_liquidity": None, "sell_side_liquidity": None,
+        "multi_timeframe_status": "DISABLED",
+        "multi_timeframe_reason": "konfirmasi multi-timeframe nonaktif",
         "anomaly_status": "UNKNOWN", "anomaly_reason": "-",
         "spread_status": "MENUNGGU", "spread_reason": "-",
         "spread_average": 0.0, "spread_maximum": 0.0,
@@ -799,6 +803,8 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
                 or not math.isfinite(value) or value < 0):
             raise ValueError(f"{label} harus angka >= 0")
     for label, value in (("Mode Hybrid", settings.hybrid_enabled),
+                         ("Konfirmasi multi-timeframe",
+                          settings.multi_timeframe_enabled),
                          ("Basket dikecualikan untuk TREND",
                           settings.hybrid_exempt_from_basket)):
         if not isinstance(value, bool):
@@ -1125,19 +1131,25 @@ def _slippage_guard(res, side: str, signal_price: float, actual_entry: float,
 
 PROFILE_SCALP = "SCALP"
 PROFILE_TREND = "TREND"
+STRATEGY_SELECTOR = StrategySelector()
 
 
-def select_entry_profile(side, market, trend_open: int) -> str:
-    """Pilih profil entry. TREND hanya bila Hybrid aktif, tren kuat searah
-    sinyal, ADX cukup, dan slot posisi TREND masih ada; selain itu SCALP."""
-    if (not CFG.hybrid_enabled or side not in ("BUY", "SELL")
-            or market is None or not market.available):
-        return PROFILE_SCALP
-    if (market.condition == "STRONG_TREND" and market.direction == side
-            and market.adx_value >= CFG.hybrid_min_adx
-            and trend_open < CFG.hybrid_max_trend_positions):
-        return PROFILE_TREND
-    return PROFILE_SCALP
+def select_entry_profile(
+    side, market, trend_open: int, multi_timeframe=None,
+    require_multi_timeframe: bool = False,
+) -> str:
+    """Kompatibilitas profil lama melalui Strategy Selector tunggal."""
+    selection = STRATEGY_SELECTOR.select(
+        side,
+        market,
+        trend_open,
+        hybrid_enabled=CFG.hybrid_enabled,
+        minimum_adx=CFG.hybrid_min_adx,
+        maximum_trend_positions=CFG.hybrid_max_trend_positions,
+        multi_timeframe=multi_timeframe,
+        require_multi_timeframe=require_multi_timeframe,
+    )
+    return selection.profile
 
 
 def profile_tp_multiplier(profile: str):
@@ -2642,6 +2654,20 @@ class PulseEngine(threading.Thread):
             market = self.coordinator.analyze_market(
                 market_rates, CFG.atr_period, momentum.signal or "NEUTRAL"
             )
+            multi_timeframe = None
+            if CFG.multi_timeframe_enabled:
+                mtf_rates = {
+                    timeframe: self.atr_tracker.get_rates(
+                        CFG.symbol, timeframe, CFG.atr_period, tick.time
+                    )
+                    for timeframe in ("M1", "M5", "M15")
+                }
+                multi_timeframe = self.coordinator.analyze_multi_timeframe(
+                    mtf_rates,
+                    tick.time,
+                    CFG.atr_period,
+                    momentum.signal or "NEUTRAL",
+                )
             anomaly = self.coordinator.evaluate_anomaly(
                 CFG.symbol,
                 tick,
@@ -2878,7 +2904,11 @@ class PulseEngine(threading.Thread):
             if not session_active:
                 blocked.append("di luar sesi")
             entry_profile = select_entry_profile(
-                side, market, len(self._trend_tickets(positions))
+                side,
+                market,
+                len(self._trend_tickets(positions)),
+                multi_timeframe,
+                CFG.multi_timeframe_enabled,
             )
             entry_tp_multiplier = profile_tp_multiplier(entry_profile)
             spread_tp_ratio = None
@@ -3021,6 +3051,8 @@ class PulseEngine(threading.Thread):
                         CFG.entry_min_momentum_confidence
                     ),
                     risk_blocking_reasons=risk_blocking_reasons,
+                    multi_timeframe=multi_timeframe,
+                    require_multi_timeframe=CFG.multi_timeframe_enabled,
                 )
                 coordinator_status = decision.status
                 coordinator_reason = decision.reason
@@ -3354,6 +3386,14 @@ class PulseEngine(threading.Thread):
                     structure_resistance=market.structure_resistance,
                     structure_confidence=market.structure_confidence,
                     structure_reason=market.structure_reason,
+                    multi_timeframe_status=(
+                        multi_timeframe.status if multi_timeframe is not None
+                        else "DISABLED"
+                    ),
+                    multi_timeframe_reason=(
+                        multi_timeframe.reason if multi_timeframe is not None
+                        else "konfirmasi multi-timeframe nonaktif"
+                    ),
                     liquidity_status=market.liquidity_status,
                     liquidity_sweep=market.liquidity_sweep,
                     liquidity_direction=market.liquidity_direction,

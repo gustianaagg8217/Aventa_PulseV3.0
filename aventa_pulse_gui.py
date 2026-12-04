@@ -89,6 +89,11 @@ SETTINGS = [
         ("entry_weight_volatility", "Bobot Volatility", "float"),
         ("entry_weight_confirmation", "Bobot Entry Confirmation", "float"),
     ]),
+    ("Multi-Timeframe", [
+        ("multi_timeframe_enabled",
+         "Wajibkan konfirmasi M1/M5/M15 (data tidak valid = blokir entry)",
+         "bool"),
+    ]),
     ("Exit · ATR Dinamis", [
         ("atr_period", "ATR period", "int"),
         ("atr_timeframe", "Timeframe ATR", "timeframe"),

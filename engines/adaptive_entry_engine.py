@@ -56,6 +56,8 @@ class AdaptiveEntryEngine:
                  max_extension_atr: float = 0.0,
                  minimum_momentum_confidence: float = 0.0,
                  risk_blocking_reasons: Optional[List[str]] = None,
+                 multi_timeframe=None,
+                 require_multi_timeframe: bool = False,
                  ) -> AdaptiveEntryDecision:
         stages = {
             "initial_signal": {"status": "WAITING", "reason": "menunggu sinyal"},
@@ -64,6 +66,7 @@ class AdaptiveEntryEngine:
             "momentum_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "structure_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "liquidity_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "multi_timeframe_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "execution_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "risk_validation": {"status": "WAITING", "reason": "belum diperiksa"},
             "final": {"status": "WAITING", "reason": "belum diputuskan"},
@@ -241,8 +244,23 @@ class AdaptiveEntryEngine:
         stages["trend_validation"] = {
             "status": "PASS", "reason": f"trend {market.direction}/{market.trend_strength:.1f}"
         }
+        if (not math.isfinite(market.false_breakout_confidence)
+                or not 0 <= market.false_breakout_confidence <= 100):
+            stages["structure_validation"] = {
+                "status": "BLOCKED",
+                "reason": "confidence false breakout tidak valid",
+            }
+            stages["final"] = {
+                "status": "REJECT",
+                "reason": stages["structure_validation"]["reason"],
+            }
+            return AdaptiveEntryDecision(
+                "BLOCKED", momentum.signal, score,
+                stages["structure_validation"]["reason"], components, stages,
+            )
         if (market.false_breakout
-                and market.false_breakout_direction == momentum.signal):
+                and market.false_breakout_direction == momentum.signal
+                and market.false_breakout_confidence >= 75.0):
             stages["structure_validation"] = {
                 "status": "BLOCKED",
                 "reason": (
@@ -357,6 +375,58 @@ class AdaptiveEntryEngine:
             stages["liquidity_validation"] = {
                 "status": "UNKNOWN",
                 "reason": market.liquidity_reason,
+            }
+        if require_multi_timeframe:
+            if multi_timeframe is None:
+                stages["multi_timeframe_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": "data multi-timeframe belum tersedia",
+                }
+            elif (not getattr(multi_timeframe, "available", True)
+                  or getattr(multi_timeframe, "status", "UNKNOWN") not in
+                  ("ACTIVE", "BLOCKED")):
+                stages["multi_timeframe_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": getattr(
+                        multi_timeframe, "reason",
+                        "data multi-timeframe tidak valid",
+                    ),
+                }
+            elif getattr(multi_timeframe, "confirmed", False):
+                if getattr(multi_timeframe, "direction", "NEUTRAL") == momentum.signal:
+                    stages["multi_timeframe_validation"] = {
+                        "status": "PASS",
+                        "reason": getattr(multi_timeframe, "reason", "arah M1/M5/M15 searah"),
+                    }
+                else:
+                    stages["multi_timeframe_validation"] = {
+                        "status": "BLOCKED",
+                        "reason": (
+                            "konfirmasi multi-timeframe bertentangan "
+                            f"dengan sinyal momentum {momentum.signal}"
+                        ),
+                    }
+            else:
+                stages["multi_timeframe_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": "konfirmasi multi-timeframe: " + getattr(
+                        multi_timeframe, "reason",
+                        "konfirmasi multi-timeframe belum terpenuhi",
+                    ),
+                }
+            if stages["multi_timeframe_validation"]["status"] == "BLOCKED":
+                stages["final"] = {
+                    "status": "REJECT",
+                    "reason": stages["multi_timeframe_validation"]["reason"],
+                }
+                return AdaptiveEntryDecision(
+                    "BLOCKED", momentum.signal, score,
+                    stages["multi_timeframe_validation"]["reason"], components, stages,
+                )
+        else:
+            stages["multi_timeframe_validation"] = {
+                "status": "DISABLED",
+                "reason": "konfirmasi multi-timeframe nonaktif",
             }
         if max_extension_atr < 0 or not math.isfinite(max_extension_atr):
             stages["execution_validation"] = {

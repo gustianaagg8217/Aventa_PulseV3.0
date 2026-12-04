@@ -809,7 +809,7 @@ engine; koordinasi final dan sebagian gate masih berada di core.
 | 0 | Audit arsitektur - selesai; rencana implementasi disetujui. |
 | 1 | Pipeline data, validasi freshness, cache, kontrak hasil, dan sinkronisasi timeframe - selesai. |
 | 2 | Perluas market intelligence: regime, struktur, liquidity, dan anomaly - selesai. |
-| 3 | Multi-timeframe, selector strategi, false-breakout, dan adaptive entry. |
+| 3 | Multi-timeframe, selector strategi, false-breakout, dan adaptive entry - selesai. |
 | 4 | Exit/risk, termasuk correlation exposure dengan fail-closed pada data tidak cukup. |
 | 5 | Satukan jalur eksekusi tanpa menghilangkan guard atau perilaku order lama. |
 | 6 | Pertahankan News Engine; integrasikan status dan kebijakan data unavailable. |
@@ -884,8 +884,9 @@ MT5 hanya dipisah bila satu jalur eksekusi dan pengelolaan posisi tetap terjaga.
 
 - Suite penuh: **128 tes lulus**; kompilasi `aventa_pulse.py`, `engines/`, dan
   `tests/` berhasil.
-- Synchronizer sudah tersedia sebagai subsystem reusable, tetapi keputusan
-  Multi-Timeframe belum diaktifkan; integrasinya berada pada PHASE 3.
+- Sinkronisasi dan konfirmasi M1/M5/M15 tersedia melalui
+  `MultiTimeframeEngine`; pengaktifan entry gate bersifat opt-in agar perilaku
+  strategi lama tetap dipertahankan sebagai default.
 - Tidak ada koneksi MT5 live, pengiriman order, atau perubahan parameter
   trading selama PHASE 1.
 
@@ -934,3 +935,48 @@ MT5 hanya dipisah bila satu jalur eksekusi dan pengelolaan posisi tetap terjaga.
 - Suite penuh: **137 tes lulus**; kompilasi `aventa_pulse.py`, `engines/`, dan
   `tests/` berhasil.
 - Validasi tidak menghubungkan MT5 live/demo dan tidak mengirim order broker.
+
+## AVENTA PULSE 3.0 - PHASE 3 selesai
+
+> Multi-timeframe, Strategy Selector, false-breakout berbasis ATR, dan gate
+> Adaptive Entry ditambahkan sebagai subsystem terpisah. Konfirmasi M1/M5/M15
+> bersifat opt-in agar konfigurasi lama tetap mempertahankan perilaku default.
+
+### Perubahan yang diterapkan
+
+- `engines/multi_timeframe_engine.py`
+  - Menilai arah M1, M5, dan M15 dari candle tertutup.
+  - Sinkronisasi memakai `MultiTimeframeDataSynchronizer` dan hanya
+    mengonfirmasi arah bila minimal dua timeframe tersedia dan searah.
+  - Data tidak lengkap, stale, belum selesai, atau bertentangan menghasilkan
+    status BLOCKED saat mode konfirmasi MTF diaktifkan.
+- `engines/strategy_selector.py`
+  - Menyatukan pemilihan SCALP/TREND pada satu contract.
+  - Profil TREND hanya dipilih saat Hybrid aktif, arah market searah, ADX
+    memenuhi batas, slot tersedia, serta konfirmasi MTF lulus bila diwajibkan.
+- `engines/adaptive_entry_engine.py`
+  - Menambahkan tahap validasi `multi_timeframe_validation`.
+  - Menambahkan evaluasi false-breakout dengan confidence minimum 75%.
+  - Saat MTF aktif, data MTF yang hilang atau tidak terkonfirmasi memblokir entry
+    secara fail-closed.
+- `engines/master_coordinator.py`
+  - Mengekspos `analyze_multi_timeframe()` dan meneruskan MTF ke Adaptive Entry.
+- `aventa_pulse.py` dan `aventa_pulse_gui.py`
+  - Menambahkan setting `multi_timeframe_enabled` yang default `false`.
+  - Mengambil candle tertutup M1/M5/M15 dan memperbarui state dashboard
+    `multi_timeframe_status` serta alasan keputusan.
+- `tests/test_multi_timeframe_engine.py`
+  - Menguji konflik MTF, data MTF hilang, dan kompatibilitas mode legacy.
+
+### Batasan dan validasi
+
+- Konfirmasi MTF memerlukan minimal 2 dari 3 timeframe mengarah sama dengan
+  sinyal entry.
+- MTF tidak mengubah pengelolaan posisi terbuka, SL/TP, risk engine, atau
+  parameter SCALP/TREND lama secara otomatis.
+- Saat MTF dinonaktifkan, jalur Adaptive Entry mempertahankan perilaku lama.
+- False-breakout hanya membatalkan entry searah jika confidence valid dan
+  minimal 75%; tidak menutup posisi terbuka secara otomatis.
+- Suite penuh: **141 tes lulus**; kompilasi `aventa_pulse.py`,
+  `aventa_pulse_gui.py`, `engines/`, dan `tests/` berhasil.
+- Tidak ada pengujian broker live; pengujian eksekusi tetap memakai mock/simulasi.

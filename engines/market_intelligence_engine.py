@@ -81,6 +81,8 @@ class MarketIntelligenceEngine:
     LOW_VOLATILITY_RATIO = 0.55
     HIGH_VOLATILITY_RATIO = 1.8
     REGIME_CONFIRMATIONS = 3
+    FALSE_BREAKOUT_MIN_PENETRATION_ATR = 0.05
+    FALSE_BREAKOUT_MIN_REENTRY_ATR = 0.05
 
     def __init__(self):
         self._confirmed_regime = "UNKNOWN"
@@ -139,7 +141,7 @@ class MarketIntelligenceEngine:
             "MODERATE"
         )
         legacy_structure_direction, false_breakout, false_breakout_direction = (
-            self._market_structure(bars)
+            self._market_structure(bars, current_atr)
         )
         structure_result = self.structure_engine.analyze(bars, current_atr)
         liquidity_result = self.liquidity_engine.analyze(
@@ -259,7 +261,7 @@ class MarketIntelligenceEngine:
             sell_side_liquidity=liquidity_result.sell_side_liquidity,
         )
 
-    def _market_structure(self, bars):
+    def _market_structure(self, bars, atr):
         lookback = self.SWING_LOOKBACK
         comparison = bars[-(2 * lookback + 1):-1]
         previous, recent = comparison[:lookback], comparison[lookback:]
@@ -271,8 +273,16 @@ class MarketIntelligenceEngine:
         swing_low = min(bar["low"] for bar in comparison)
         latest = bars[-1]
 
-        false_up = latest["high"] > swing_high and latest["close"] <= swing_high
-        false_down = latest["low"] < swing_low and latest["close"] >= swing_low
+        minimum_penetration = atr * self.FALSE_BREAKOUT_MIN_PENETRATION_ATR
+        minimum_reentry = atr * self.FALSE_BREAKOUT_MIN_REENTRY_ATR
+        false_up = (
+            latest["high"] >= swing_high + minimum_penetration
+            and latest["close"] <= swing_high - minimum_reentry
+        )
+        false_down = (
+            latest["low"] <= swing_low - minimum_penetration
+            and latest["close"] >= swing_low + minimum_reentry
+        )
         if false_up:
             false_direction = "BUY"
         elif false_down:
