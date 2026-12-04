@@ -24,6 +24,7 @@ import customtkinter as ctk
 import aventa_pulse as core
 from aventa_pulse import CFG
 from engines.app_paths import get_app_data_dir
+from engines.performance_analytics_engine import export_performance_report
 
 APP_NAME = "AVENTA"
 APP_NAME2 = "PULSE"
@@ -541,12 +542,26 @@ class App(ctk.CTk):
         )
         analytics.grid(row=1, column=0, sticky="nsew", padx=8, pady=8)
         analytics.grid_columnconfigure(0, weight=1)
+        analytics.grid_columnconfigure(1, weight=0)
         ctk.CTkLabel(
             analytics, text="RINGKASAN PERFORMA · SQLITE / DEAL MT5",
             font=F(10, "bold"), text_color=MUTED, anchor="w",
         ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
+        export_buttons = ctk.CTkFrame(analytics, fg_color="transparent")
+        export_buttons.grid(row=0, column=1, sticky="e", padx=12, pady=(8, 2))
+        ctk.CTkButton(
+            export_buttons, text="CSV", width=64, height=26,
+            command=lambda: self._export_performance("csv"),
+        ).pack(side="left", padx=3)
+        ctk.CTkButton(
+            export_buttons, text="JSON", width=64, height=26,
+            command=lambda: self._export_performance("json"),
+        ).pack(side="left", padx=3)
         metrics = ctk.CTkFrame(analytics, fg_color="transparent")
-        metrics.grid(row=1, column=0, sticky="nsew", padx=8, pady=(0, 10))
+        metrics.grid(
+            row=1, column=0, columnspan=2, sticky="nsew",
+            padx=8, pady=(0, 4),
+        )
         metric_titles = (
             ("closed_deals", "DEAL TUTUP"),
             ("net_profit", "NET P/L"),
@@ -568,6 +583,14 @@ class App(ctk.CTk):
             )
             value.pack(anchor="w", padx=10, pady=(0, 2))
             self.analytics_values[key] = value
+        self.analytics_report_detail = ctk.CTkLabel(
+            analytics, text="Menunggu ringkasan trade tertutup",
+            font=F(10), text_color=MUTED, anchor="w",
+        )
+        self.analytics_report_detail.grid(
+            row=2, column=0, columnspan=2, sticky="ew",
+            padx=16, pady=(0, 10),
+        )
 
     # --------------------------------------------------------- settings
     def _build_settings(self, tab):
@@ -1574,6 +1597,61 @@ class App(ctk.CTk):
         )
         self.analytics_values["max_equity_drawdown_pct"].configure(
             text=f"{max_drawdown:.2f}%"
+        )
+        report_summary = (
+            (state.get("performance_report") or {}).get("summary") or {}
+        )
+        if report_summary:
+            average_profit = report_summary.get("average_profit")
+            average_loss = report_summary.get("average_loss")
+            average_profit_text = (
+                f"{average_profit:+,.2f}" if average_profit is not None else "—"
+            )
+            average_loss_text = (
+                f"{average_loss:+,.2f}" if average_loss is not None else "—"
+            )
+            self.analytics_report_detail.configure(
+                text=(
+                    f"{report_summary.get('trade_count', 0)} trade selesai · "
+                    f"expectancy {report_summary.get('expected_payoff', 0.0):+,.2f} · "
+                    f"avg win/loss {average_profit_text}/{average_loss_text} · "
+                    f"streak {report_summary.get('consecutive_wins', 0)}W/"
+                    f"{report_summary.get('consecutive_losses', 0)}L"
+                )
+            )
+
+    def _export_performance(self, file_format):
+        report = self.shared.snapshot().get("performance_report") or {}
+        if not report.get("summary"):
+            messagebox.showwarning(
+                "Laporan belum tersedia",
+                "Belum ada laporan performa untuk diekspor.",
+                parent=self,
+            )
+            return
+        filename = filedialog.asksaveasfilename(
+            parent=self,
+            title="Ekspor laporan performa",
+            defaultextension=f".{file_format}",
+            initialfile=f"aventa_pulse_performance.{file_format}",
+            filetypes=[
+                (f"{file_format.upper()} files", f"*.{file_format}"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not filename:
+            return
+        try:
+            export_performance_report(report, Path(filename), file_format)
+        except (OSError, TypeError, ValueError) as exc:
+            core.log.exception("Ekspor laporan performa gagal")
+            messagebox.showerror(
+                "Ekspor gagal", f"Laporan tidak dapat disimpan:\n{exc}",
+                parent=self,
+            )
+            return
+        messagebox.showinfo(
+            "Ekspor selesai", f"Laporan disimpan:\n{filename}", parent=self,
         )
 
     def _update_positions(self, rows, digits):

@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import queue
+import sqlite3
 import sys
 import threading
 import time
@@ -370,7 +371,7 @@ def _default_state() -> dict:
         "entry_action": "WAIT",
         "entry_stages": {},
         "ticks": 0, "trades_hour": 0, "positions": [],
-        "performance": {},
+        "performance": {}, "performance_report": {},
     }
 
 
@@ -1904,6 +1905,9 @@ class PulseEngine(threading.Thread):
         self._consecutive_loss_streak = 0
         self._latest_loss_msc = None
         self._loss_history_available = False
+        self._last_analytics_decision_key = None
+        self._last_performance_report_msc = 0
+        self._performance_report_refresh_lock = threading.Lock()
 
     def _evaluate_news(self):
         return self.coordinator.news_intelligence_engine.evaluate(
@@ -2096,9 +2100,43 @@ class PulseEngine(threading.Thread):
         )
         if inserted:
             log.info("Analytics | %d deal MT5 baru disimpan", inserted)
-        self.shared.publish(performance=analytics.performance_summary(
+        performance = analytics.performance_summary(
             account.login, account.server, CFG.magic, CFG.symbol
-        ))
+        )
+        if (now_msc - self._last_performance_report_msc >= 30_000
+                and self._performance_report_refresh_lock.acquire(blocking=False)):
+            self._last_performance_report_msc = now_msc
+
+            def refresh_performance_report():
+                try:
+                    report = analytics.performance_report(
+                        account.login, account.server, CFG.magic, CFG.symbol,
+                        CFG.broker_utc_offset_hours,
+                    )
+                    self.shared.publish(performance_report=report)
+                except (OSError, sqlite3.Error, TypeError, ValueError,
+                        OverflowError) as exc:
+                    log.error(
+                        "Laporan Performance Intelligence gagal diperbarui: %s",
+                        exc,
+                    )
+                finally:
+                    self._performance_report_refresh_lock.release()
+
+            try:
+                report_thread = threading.Thread(
+                    target=refresh_performance_report,
+                    name="PerformanceReportRefresh",
+                    daemon=True,
+                )
+                report_thread.start()
+            except (OSError, RuntimeError) as exc:
+                self._performance_report_refresh_lock.release()
+                log.error(
+                    "Thread laporan Performance Intelligence gagal dimulai: %s",
+                    exc,
+                )
+        self.shared.publish(performance=performance)
         return True
 
     # ---- perintah dari GUI ----
@@ -2872,6 +2910,26 @@ class PulseEngine(threading.Thread):
                             result, opened_side, opened_atr, price, time_msc
                         )
                         self._record_profile(result, entry_profile)
+                        try:
+                            order_id = int(getattr(result, "order", 0) or 0)
+                        except (TypeError, ValueError, OverflowError):
+                            order_id = 0
+                        if order_id <= 0:
+                            log.warning(
+                                "Konteks analytics dilewati: order ID tidak valid"
+                            )
+                            return
+                        try:
+                            analytics.record_entry_context(
+                                acc.login, acc.server, CFG.magic, CFG.symbol,
+                                order_id, time_msc, opened_side, market.regime,
+                                decision.score, entry_profile, spread_pts,
+                            )
+                        except (TypeError, ValueError) as exc:
+                            log.exception(
+                                "Konteks analytics tidak valid untuk order %s: %s",
+                                order_id, exc,
+                            )
 
                     opened = self.coordinator.execute_entry(
                         decision,
@@ -2949,6 +3007,27 @@ class PulseEngine(threading.Thread):
                             "status": "REJECT", "reason": guard["reason"]
                         },
                     }
+                analytics_direction = (
+                    side if side in ("BUY", "SELL") else "NEUTRAL"
+                )
+                decision_key = (
+                    entry_action, analytics_direction, str(entry_reason or "-"),
+                    str(market.regime),
+                )
+                if decision_key != self._last_analytics_decision_key:
+                    self._last_analytics_decision_key = decision_key
+                    if entry_action == "REJECT":
+                        try:
+                            analytics.record_entry_decision(
+                                acc.login, acc.server, CFG.magic, CFG.symbol,
+                                int(time.time() * 1000), analytics_direction,
+                                entry_action, str(entry_reason or "Tidak diketahui"),
+                                str(market.regime), entry_score, spread_pts,
+                            )
+                        except (TypeError, ValueError) as exc:
+                            log.exception(
+                                "Keputusan entry analytics tidak valid: %s", exc
+                            )
                 engine_status = {
                     "momentum": "AKTIF",
                     "market": "AKTIF" if market.available else "DATA KURANG",

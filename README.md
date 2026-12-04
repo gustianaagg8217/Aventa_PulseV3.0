@@ -179,7 +179,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 ## Revisi 1 — Audit PHASE 0
 
-> Status: audit PHASE 0 selesai. PHASE 1 sampai PHASE 5 sudah diterapkan secara bertahap.
+> Status: audit PHASE 0 selesai. PHASE 1 sampai PHASE 6 sudah diterapkan secara bertahap.
 
 ### Struktur aktual
 
@@ -197,7 +197,8 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 - Break-even, trailing, exit waktu/opposite/reversal, close basket profit, dan perlindungan TREND dari basket.
 - Lot tetap/berbasis risiko, limit margin, rugi harian, floating loss, drawdown, jumlah trade, dan persistensi risiko harian.
 - Validasi akun real/demo, guard order ambigu, partial-fill guard, verifikasi close/SL, reconnect MT5, dan histori deal SQLite.
-- Dashboard engine, status entry/risk, posisi, performa, dan log streaming ke GUI.
+- Dashboard engine, status entry/risk, posisi, performa, ekspor laporan CSV/JSON,
+  dan log streaming ke GUI.
 - Backtest training/out-of-sample, filter spread, ATR, dan pencarian parameter.
 
 ### Delapan engine revisi
@@ -537,3 +538,61 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 - Tidak ada request API live atau order broker yang dijalankan selama tes;
   koneksi kalender operasional memerlukan API key dan paket Trading Economics
   yang sesuai.
+
+## Revisi 1 — PHASE 6 selesai
+
+> Status: Performance Intelligence menghasilkan laporan berkala dan ekspor
+> manual. Analisis tidak mengubah parameter trading.
+
+### Perubahan yang diterapkan
+
+- `engines/performance_analytics_engine.py`
+  - Menyimpan tipe/alasan deal serta konteks entry (arah, regime, skor, profil,
+    spread points) dan keputusan REJECT untuk alasan kegagalan entry.
+  - Memigrasikan database SQLite lama dengan kolom `deal_type` dan
+    `deal_reason`.
+  - Menyusun metrik hanya dari posisi yang volume entry dan close-nya seimbang;
+    posisi aktif atau partial close tidak dihitung sebagai trade selesai.
+  - Menghasilkan win rate, profit factor, net P/L, rata-rata profit/loss,
+    expected payoff, streak, drawdown equity, serta grup BUY/SELL, session,
+    regime, entry score, profil strategi, dan jam broker.
+  - Menyertakan analisis spread, alasan close/reject, rekomendasi manual, serta
+    ekspor JSON dan CSV yang memuat ringkasan, kelompok, metodologi, dan batasan.
+- `aventa_pulse.py`
+  - Mencatat konteks setelah order berhasil dibuka; kegagalan penyimpanan
+    analytics dicatat tanpa membatalkan atau mengubah order yang telah berhasil.
+  - Menyimpan keputusan REJECT yang berubah secara deduplicated dan menerbitkan
+    laporan terbaru ke GUI setiap 30 detik melalui worker latar agar agregasi
+    SQLite tidak menahan loop trading.
+- `aventa_pulse_gui.py`
+  - Menampilkan trade selesai, expectancy, rata-rata win/loss, dan streak serta
+    menyediakan tombol ekspor CSV/JSON.
+- `tests/test_performance_analytics_engine.py`
+  - Menambahkan tes posisi selesai vs partial, metrik/grouping, deduplikasi
+    alasan reject, migrasi skema, dan ekspor.
+
+### Metodologi dan batasan
+
+- Net P/L trade menjumlahkan profit, commission, swap, dan fee dari seluruh deal
+  posisi. Riwayat sebelum pencatatan konteks PHASE 6 tetap dianalisis, tetapi
+  metadata entry yang tidak tersimpan ditandai `UNKNOWN`.
+- Bucket session adalah perkiraan UTC (Asia 00–08, Europe 08–13, US 13–22,
+  off-hours 22–24); tidak mengikuti daylight-saving. Jam broker memakai offset
+  tetap `broker_utc_offset_hours`.
+- Korelasi spread menggunakan spread saat keputusan entry dalam points sebagai
+  proxy, bukan biaya spread dalam mata uang akun.
+- Drawdown diambil dari snapshot equity tersimpan. Rekomendasi hanya membantu
+  evaluasi manual; tidak ada auto-tuning atau perubahan konfigurasi trading.
+
+### Hasil pengujian PHASE 6
+
+- Tes laporan/ekspor, posisi partial, migrasi database, dan agregasi analytics
+  terarah: **4 tes lulus**.
+- Compile Python dan pemeriksaan syntax Pylance untuk file yang berubah berhasil;
+  modul analytics tidak memiliki diagnostik Pylance.
+- Suite penuh menjalankan 109 tes dan saat ini mencatat 44 error pada API baseline
+  yang belum tersedia, termasuk `PositionATRRegistry.bind_account`,
+  `PerformanceAnalyticsEngine.realized_daily_loss_since`,
+  `aventa_pulse.ENTRY_ORDER_LATENCIES`, dan `PositionRisk`. Tes PHASE 6 yang
+  terarah lulus; error suite penuh perlu ditangani terpisah dari implementasi ini.
+- Tidak ada order broker live yang dijalankan selama implementasi atau tes.
