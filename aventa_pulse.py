@@ -80,6 +80,14 @@ class Config:
     be_atr_multiplier: float = 1.0
     trailing_start_atr_multiplier: float = 1.2
     trailing_distance_atr_multiplier: float = 0.8
+    adaptive_exit_by_regime: bool = False
+    trend_exit_atr_factor: float = 1.25
+    risk_exit_atr_factor: float = 0.75
+    exit_on_momentum_weakening: bool = False
+    momentum_weakening_min_profit_atr: float = 0.25
+    partial_close_enabled: bool = False
+    partial_close_trigger_atr: float = 1.5
+    partial_close_fraction: float = 0.5
     entry_min_score: float = 70.0
     entry_min_momentum_confidence: float = 55.0
     max_entry_extension_atr: float = 1.0
@@ -613,6 +621,10 @@ def _validate_symbol_info(info) -> None:
             or not isinstance(info.trade_stops_level, int)
             or info.trade_stops_level < 0):
         raise ValueError("Metadata harga/stops_level symbol tidak valid")
+    freeze_level = getattr(info, "trade_freeze_level", 0)
+    if (isinstance(freeze_level, bool) or not isinstance(freeze_level, int)
+            or freeze_level < 0):
+        raise ValueError("Metadata freeze_level symbol tidak valid")
     if (not math.isfinite(info.volume_step) or info.volume_step <= 0
             or not math.isfinite(info.volume_min) or info.volume_min <= 0
             or not math.isfinite(info.volume_max)
@@ -639,6 +651,16 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
     if any(not math.isfinite(value) or value <= 0
            for value in multipliers):
         raise ValueError("Semua ATR multiplier harus berupa angka positif")
+    if (any(not math.isfinite(value) or not 0 < value <= 5
+            for value in (settings.trend_exit_atr_factor,
+                          settings.risk_exit_atr_factor))
+            or not math.isfinite(settings.momentum_weakening_min_profit_atr)
+            or settings.momentum_weakening_min_profit_atr < 0
+            or not math.isfinite(settings.partial_close_trigger_atr)
+            or settings.partial_close_trigger_atr <= 0
+            or not math.isfinite(settings.partial_close_fraction)
+            or not 0 < settings.partial_close_fraction < 1):
+        raise ValueError("Pengaturan adaptive exit atau partial close tidak valid")
     if (isinstance(settings.be_offset_points, bool)
             or not isinstance(settings.be_offset_points, int)
             or settings.be_offset_points < 0
@@ -805,6 +827,9 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
             settings.drawdown_from_high_watermark,
             settings.exit_on_opposite_signal,
             settings.exit_on_reversal_warning,
+            settings.adaptive_exit_by_regime,
+            settings.exit_on_momentum_weakening,
+            settings.partial_close_enabled,
             settings.allow_live_trading)):
         raise ValueError("Pengaturan boolean tidak valid")
 
@@ -1331,12 +1356,48 @@ def open_trade(side: str, info, tick, atr_value: float, on_open=None,
     return False
 
 
-def close_position(p, info, tick, reason: str) -> bool:
+def partial_close_volume(info, position_volume: float, fraction: float) -> float:
+    _validate_symbol_info(info)
+    if (not math.isfinite(position_volume) or position_volume <= 0
+            or not math.isfinite(fraction) or not 0 < fraction < 1):
+        raise ValueError("Volume posisi atau fraksi partial close tidak valid")
+    close_volume = norm_lot(info, position_volume * fraction)
+    tolerance = max(info.volume_step * 1e-8, 1e-12)
+    remaining = position_volume - close_volume
+    if close_volume >= position_volume - tolerance:
+        raise ValueError("Volume partial close akan menutup seluruh posisi")
+    if remaining < info.volume_min - tolerance:
+        raise ValueError("Sisa volume partial close di bawah minimum broker")
+    normalized_remaining = norm_lot(info, remaining)
+    if abs(normalized_remaining - remaining) > tolerance:
+        raise ValueError("Sisa volume partial close tidak sesuai volume_step broker")
+    return close_volume
+
+
+def close_position(p, info, tick, reason: str,
+                   volume: float | None = None) -> bool:
     if tick is None:
         log.error("CLOSE #%s dibatalkan: tick tidak tersedia", p.ticket)
         return False
     try:
         _validate_symbol_info(info)
+        close_volume = p.volume if volume is None else volume
+        volume_tolerance = max(info.volume_step * 1e-6, 1e-12)
+        if (not math.isfinite(p.volume) or p.volume <= 0
+                or not math.isfinite(close_volume) or close_volume <= 0
+                or close_volume > p.volume + volume_tolerance):
+            raise ValueError("volume posisi atau volume close tidak valid")
+        normalized_close_volume = norm_lot(info, close_volume)
+        if abs(normalized_close_volume - close_volume) > volume_tolerance:
+            raise ValueError("volume close tidak sesuai volume_step broker")
+        expected_remaining = p.volume - close_volume
+        full_close = expected_remaining <= volume_tolerance
+        if not full_close:
+            if expected_remaining < info.volume_min - volume_tolerance:
+                raise ValueError("sisa volume posisi di bawah minimum broker")
+            normalized_remaining = norm_lot(info, expected_remaining)
+            if abs(normalized_remaining - expected_remaining) > volume_tolerance:
+                raise ValueError("sisa volume posisi tidak sesuai volume_step broker")
         if (not math.isfinite(p.volume) or p.volume <= 0
                 or p.type not in (mt5.POSITION_TYPE_BUY,
                                   mt5.POSITION_TYPE_SELL)
@@ -1352,7 +1413,7 @@ def close_position(p, info, tick, reason: str) -> bool:
     req = {
         "action": mt5.TRADE_ACTION_DEAL,
         "symbol": p.symbol,
-        "volume": p.volume,
+        "volume": close_volume,
         "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
         "position": p.ticket,
         "price": tick.bid if is_buy else tick.ask,
@@ -1391,6 +1452,86 @@ def close_position(p, info, tick, reason: str) -> bool:
         log.error("CLOSE #%s: jawaban MT5 bertentangan dengan daftar posisi",
                   p.ticket)
         return False
+    if not full_close and remaining is None:
+        _record_uncertain_order(
+            req,
+            f"PARTIAL CLOSE #{p.ticket} tidak terverifikasi: posisi tidak "
+            "ditemukan setelah volume parsial diminta",
+        )
+        log.error("PARTIAL CLOSE #%s menghilangkan seluruh posisi", p.ticket)
+        return False
+    if remaining is not None and not full_close:
+        remaining_volume = getattr(remaining, "volume", None)
+        partial_fill = (
+            getattr(result, "retcode", None)
+            == getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", -1)
+        )
+        reported_volume = getattr(result, "volume", None)
+        valid_reported_volume = (
+            isinstance(reported_volume, (int, float))
+            and not isinstance(reported_volume, bool)
+            and math.isfinite(reported_volume)
+            and 0 < reported_volume <= close_volume + volume_tolerance
+        )
+        if partial_fill and not valid_reported_volume:
+            _record_uncertain_order(
+                req,
+                f"PARTIAL CLOSE #{p.ticket} memberi volume fill tidak valid: "
+                f"{reported_volume}",
+            )
+            log.error("PARTIAL CLOSE #%s memberi volume fill tidak valid", p.ticket)
+            return False
+        if (not partial_fill
+                and isinstance(reported_volume, (int, float))
+                and not isinstance(reported_volume, bool)
+                and math.isfinite(reported_volume)
+                and 0 < reported_volume <= close_volume + volume_tolerance
+                and abs(reported_volume - close_volume) > volume_tolerance):
+            _record_uncertain_order(
+                req,
+                f"PARTIAL CLOSE #{p.ticket} volume fill tidak sesuai request: "
+                f"{reported_volume} != {close_volume}",
+            )
+            log.error("PARTIAL CLOSE #%s volume fill tidak sesuai", p.ticket)
+            return False
+        filled_volume = close_volume
+        if (isinstance(reported_volume, (int, float))
+                and not isinstance(reported_volume, bool)
+                and math.isfinite(reported_volume)
+                and 0 < reported_volume <= close_volume + volume_tolerance):
+            filled_volume = float(reported_volume)
+        expected_after_fill = p.volume - filled_volume
+        if (not isinstance(remaining_volume, (int, float))
+                or isinstance(remaining_volume, bool)):
+            _record_uncertain_order(
+                req,
+                f"PARTIAL CLOSE #{p.ticket} tidak dapat diverifikasi: "
+                f"volume awal={p.volume} volume tersisa={remaining_volume}",
+            )
+            log.error("PARTIAL CLOSE #%s belum terverifikasi", p.ticket)
+            return False
+        remaining_volume_value = float(remaining_volume)
+        if (not math.isfinite(remaining_volume_value)
+                or abs(remaining_volume_value - expected_after_fill)
+                > volume_tolerance
+                or remaining_volume_value
+                < info.volume_min - volume_tolerance):
+            _record_uncertain_order(
+                req,
+                f"PARTIAL CLOSE #{p.ticket} tidak dapat diverifikasi: "
+                f"volume awal={p.volume} volume tersisa={remaining_volume_value}",
+            )
+            log.error("PARTIAL CLOSE #%s belum terverifikasi", p.ticket)
+            return False
+        normalized_remaining = norm_lot(info, remaining_volume_value)
+        if abs(normalized_remaining - remaining_volume_value) > volume_tolerance:
+            _record_uncertain_order(
+                req,
+                f"PARTIAL CLOSE #{p.ticket} menghasilkan volume sisa "
+                f"di luar volume_step: {remaining_volume}",
+            )
+            log.error("PARTIAL CLOSE #%s menghasilkan volume tidak valid", p.ticket)
+            return False
     realized = (
         None if already_closed
         else _realized_deal_profit(getattr(result, "deal", 0))
@@ -1403,13 +1544,14 @@ def close_position(p, info, tick, reason: str) -> bool:
         profit_text = f"~{p.profit:.2f} (floating saat keputusan, realisasi belum tersedia)"
     log.info(
         "CLOSE #%s (%s) order=%s deal=%s retcode=%s profit=%s "
-        "verified=%s remaining_volume=%s",
+        "verified=%s remaining_volume=%s requested_volume=%s",
         p.ticket, reason, getattr(result, "order", 0),
         getattr(result, "deal", 0), getattr(result, "retcode", "unknown"),
-        profit_text, remaining is None,
+        profit_text, remaining is None or not full_close,
         getattr(remaining, "volume", 0.0) if remaining is not None else 0.0,
+        close_volume,
     )
-    return remaining is None
+    return remaining is None or not full_close
 
 
 def close_on_basket_profit(
@@ -1491,7 +1633,12 @@ def modify_sl(p, new_sl: float, info, tick, mode: str = "MANUAL") -> bool:
                 or (not is_buy and (new_sl > p.price_open
                                     or (p.sl > 0 and new_sl >= p.sl)))):
             raise ValueError("SL baru akan memperlebar risiko atau bukan perbaikan")
-        min_gap = max(info.trade_stops_level * info.point, info.trade_tick_size)
+        freeze_level = getattr(info, "trade_freeze_level", 0)
+        min_gap = max(
+            info.trade_stops_level * info.point,
+            freeze_level * info.point,
+            info.trade_tick_size,
+        )
         if ((is_buy and new_sl > tick.bid - min_gap)
                 or (not is_buy and new_sl < tick.ask + min_gap)):
             raise ValueError("SL baru melanggar minimum stop distance broker")
@@ -1575,11 +1722,17 @@ def modify_sl(p, new_sl: float, info, tick, mode: str = "MANUAL") -> bool:
 def manage_positions(info, tick, positions, protected_tickets: set,
                      atr_value=None, position_atr=None, momentum_signal=None,
                      market=None, exit_coordinator=None,
-                     profile_of=None) -> dict:
+                     profile_of=None, momentum_exhausted=False,
+                     momentum_acceleration_state="STEADY",
+                     partial_close_registry=None) -> dict:
     exit_engine = exit_coordinator or IntelligentExitEngine()
     position_atr = position_atr or {}
     point = info.point
-    min_gap = max(info.trade_stops_level * point, info.trade_tick_size)
+    min_gap = max(
+        info.trade_stops_level * point,
+        getattr(info, "trade_freeze_level", 0) * point,
+        info.trade_tick_size,
+    )
     states = {}
     for p in positions:
         if p.ticket in protected_tickets:
@@ -1594,6 +1747,13 @@ def manage_positions(info, tick, positions, protected_tickets: set,
             momentum_signal,
             bool(market and market.reversal_warning),
             market.direction if market else "NEUTRAL",
+            getattr(market, "regime", "UNKNOWN") if market else "UNKNOWN",
+            (
+                partial_close_registry.partial_close_handled(p)
+                if partial_close_registry is not None else False
+            ),
+            momentum_exhausted,
+            momentum_acceleration_state,
         )
         decision = (
             exit_engine.evaluate(*exit_args)
@@ -1604,9 +1764,42 @@ def manage_positions(info, tick, positions, protected_tickets: set,
             "break_even_active": decision.break_even_active,
             "trailing_active": decision.trailing_active,
             "profile": profile_name,
+            "partial_close_triggered": decision.partial_close,
+            "partial_close_handled": (
+                partial_close_registry.partial_close_handled(p)
+                if partial_close_registry is not None else False
+            ),
         }
         if decision.close_reason:
             close_position(p, info, tick, decision.close_reason)
+            continue
+        if decision.partial_close:
+            if partial_close_registry is None:
+                log.error(
+                    "PARTIAL CLOSE #%s dibatalkan: status satu-kali tidak dapat disimpan",
+                    p.ticket,
+                )
+                continue
+            try:
+                close_volume = partial_close_volume(
+                    info, p.volume, CFG.partial_close_fraction
+                )
+            except (AttributeError, TypeError, ValueError, ArithmeticError) as exc:
+                partial_close_registry.mark_partial_close_handled(p)
+                states[p.ticket]["partial_close_handled"] = True
+                log.warning(
+                    "PARTIAL CLOSE #%s dilewati sesuai batas broker: %s",
+                    p.ticket, exc,
+                )
+                continue
+            partial_close_registry.mark_partial_close_handled(p)
+            states[p.ticket]["partial_close_handled"] = True
+            if close_position(
+                    p, info, tick, "partial-profit", volume=close_volume):
+                log.info(
+                    "PARTIAL CLOSE #%s terverifikasi | volume=%.4f dari %.4f",
+                    p.ticket, close_volume, p.volume,
+                )
             continue
         new_sl = decision.new_sl
         if new_sl is not None:
@@ -2153,6 +2346,9 @@ class PulseEngine(threading.Thread):
                 info, tick, managed_positions, self.protected, atr_value,
                 position_atr, momentum.signal, market, self.coordinator,
                 profile_of=self._profile_of,
+                momentum_exhausted=momentum.exhausted,
+                momentum_acceleration_state=momentum.acceleration_state,
+                partial_close_registry=self.position_atr_registry,
             )
             refreshed_info, managed_positions = self._positions_or_reconnect(
                 expected_login, expected_server

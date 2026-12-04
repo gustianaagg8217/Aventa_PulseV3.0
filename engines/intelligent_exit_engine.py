@@ -15,6 +15,7 @@ class ExitDecision:
     new_sl: Optional[float]
     break_even_active: bool
     trailing_active: bool
+    partial_close: bool = False
 
 
 class PositionATRRegistry:
@@ -22,7 +23,19 @@ class PositionATRRegistry:
         self.path = path
         self._position_atr: Dict[int, float] = {}
         self._pending: List[dict] = []
+        self._partial_close_handled: set[int] = set()
         self._load()
+
+    @staticmethod
+    def _position_key(position) -> int:
+        return int(getattr(position, "identifier", 0) or position.ticket)
+
+    def partial_close_handled(self, position) -> bool:
+        return self._position_key(position) in self._partial_close_handled
+
+    def mark_partial_close_handled(self, position) -> None:
+        self._partial_close_handled.add(self._position_key(position))
+        self._save()
 
     def register_open(self, result, side: str, atr: float, price: float,
                       time_msc: int) -> None:
@@ -43,6 +56,9 @@ class PositionATRRegistry:
                     current_atr: Optional[float], tolerance: float,
                     now_msc: int, side_of) -> Dict[int, Optional[float]]:
         active_tickets = {int(position.ticket) for position in positions}
+        active_position_keys = active_tickets | {
+            self._position_key(position) for position in positions
+        }
         changed = False
         for position in positions:
             ticket = int(position.ticket)
@@ -83,6 +99,10 @@ class PositionATRRegistry:
             for ticket in stale:
                 del self._position_atr[ticket]
             changed = True
+        stale_partial = self._partial_close_handled - active_position_keys
+        if stale_partial:
+            self._partial_close_handled.difference_update(stale_partial)
+            changed = True
 
         retained = []
         for pending in self._pending:
@@ -114,7 +134,9 @@ class PositionATRRegistry:
         try:
             contexts = data.get("positions", {})
             pending = data.get("pending", [])
-            if not isinstance(contexts, dict) or not isinstance(pending, list):
+            partial_close_handled = data.get("partial_close_handled", [])
+            if (not isinstance(contexts, dict) or not isinstance(pending, list)
+                    or not isinstance(partial_close_handled, list)):
                 raise ValueError("format konteks posisi tidak valid")
             for ticket, atr in contexts.items():
                 value = float(atr)
@@ -143,9 +165,18 @@ class PositionATRRegistry:
                     self._pending.append(normalized)
                 else:
                     log.warning("Konteks pending posisi ATR tidak valid; diabaikan")
+            for position_key in partial_close_handled:
+                try:
+                    value = int(position_key)
+                except (TypeError, ValueError, OverflowError):
+                    log.warning("Status partial close tidak valid; diabaikan")
+                    continue
+                if value > 0:
+                    self._partial_close_handled.add(value)
         except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             self._position_atr.clear()
             self._pending.clear()
+            self._partial_close_handled.clear()
             log.warning("Konteks posisi ATR diabaikan: %s", exc)
 
     def _save(self) -> None:
@@ -153,6 +184,7 @@ class PositionATRRegistry:
             self.path.write_text(json.dumps({
                 "positions": self._position_atr,
                 "pending": self._pending,
+                "partial_close_handled": sorted(self._partial_close_handled),
             }, indent=2), encoding="utf-8")
         except OSError as exc:
             log.error("Gagal menyimpan konteks posisi ATR: %s", exc)
@@ -162,7 +194,10 @@ class IntelligentExitEngine:
     def evaluate(self, position, is_buy: bool, current_price: float,
                  atr_value: Optional[float], info, tick, settings,
                  momentum_signal: Optional[str], reversal_warning: bool,
-                 market_direction: str) -> ExitDecision:
+                 market_direction: str, market_regime: str = "UNKNOWN",
+                 partial_close_done: bool = False,
+                 momentum_exhausted: bool = False,
+                 momentum_acceleration_state: str = "STEADY") -> ExitDecision:
         age_seconds = (tick.time_msc - position.time_msc) / 1000.0
         if age_seconds >= settings.max_hold_sec:
             return ExitDecision("time", None, False, False)
@@ -184,11 +219,50 @@ class IntelligentExitEngine:
             current_price - position.price_open if is_buy
             else position.price_open - current_price
         )
+        if (getattr(settings, "exit_on_momentum_weakening", False)
+                and (momentum_exhausted
+                     or momentum_acceleration_state == "DECELERATING")):
+            minimum_profit_atr = getattr(
+                settings, "momentum_weakening_min_profit_atr", 0.25
+            )
+            if profit_distance >= atr_value * minimum_profit_atr:
+                return ExitDecision(
+                    "momentum-weakening", None, False, False
+                )
+
+        be_multiplier = settings.be_atr_multiplier
+        trailing_start_multiplier = settings.trailing_start_atr_multiplier
+        trailing_distance_multiplier = (
+            settings.trailing_distance_atr_multiplier
+        )
+        if getattr(settings, "adaptive_exit_by_regime", False):
+            position_direction = "BUY" if is_buy else "SELL"
+            trend_regime = (
+                "STRONG_TREND_UP" if position_direction == "BUY"
+                else "STRONG_TREND_DOWN"
+            )
+            risk_regimes = {
+                "POTENTIAL_REVERSAL", "HIGH_VOLATILITY",
+                "LOW_VOLATILITY",
+            }
+            if market_regime == trend_regime:
+                factor = getattr(settings, "trend_exit_atr_factor", 1.25)
+            elif (market_regime in risk_regimes
+                  or market_regime in ("STRONG_TREND_UP", "STRONG_TREND_DOWN")):
+                factor = getattr(settings, "risk_exit_atr_factor", 0.75)
+            else:
+                factor = 1.0
+            if not math.isfinite(factor) or factor <= 0:
+                return ExitDecision(None, None, False, False)
+            be_multiplier *= factor
+            trailing_start_multiplier *= factor
+            trailing_distance_multiplier *= factor
+
         break_even_active = (
-            profit_distance >= atr_value * settings.be_atr_multiplier
+            profit_distance >= atr_value * be_multiplier
         )
         trailing_active = (
-            profit_distance >= atr_value * settings.trailing_start_atr_multiplier
+            profit_distance >= atr_value * trailing_start_multiplier
         )
         new_sl = None
 
@@ -209,7 +283,7 @@ class IntelligentExitEngine:
                 new_sl = candidate
 
         if trailing_active:
-            trailing_distance = atr_value * settings.trailing_distance_atr_multiplier
+            trailing_distance = atr_value * trailing_distance_multiplier
             candidate = (
                 current_price - trailing_distance if is_buy
                 else current_price + trailing_distance
@@ -230,6 +304,12 @@ class IntelligentExitEngine:
             if (is_buy and new_sl < position.price_open) or (
                     not is_buy and new_sl > position.price_open):
                 new_sl = None
+        partial_close = False
+        trigger_atr = getattr(settings, "partial_close_trigger_atr", 1.5)
+        if (getattr(settings, "partial_close_enabled", False)
+                and not partial_close_done
+                and math.isfinite(trigger_atr) and trigger_atr > 0):
+            partial_close = profit_distance >= atr_value * trigger_atr
         return ExitDecision(
-            None, new_sl, break_even_active, trailing_active
+            None, new_sl, break_even_active, trailing_active, partial_close
         )

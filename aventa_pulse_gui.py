@@ -96,8 +96,16 @@ SETTINGS = [
         ("be_atr_multiplier", "Break-even ATR multiplier", "float"),
         ("trailing_start_atr_multiplier", "Trailing start ATR multiplier", "float"),
         ("trailing_distance_atr_multiplier", "Trailing distance ATR multiplier", "float"),
+        ("adaptive_exit_by_regime", "Aktifkan adaptive exit berdasarkan regime", "bool"),
+        ("trend_exit_atr_factor", "Faktor ATR saat trend searah (x)", "float"),
+        ("risk_exit_atr_factor", "Faktor ATR saat regime berisiko (x)", "float"),
         ("exit_on_opposite_signal", "Keluar saat sinyal berlawanan", "bool"),
         ("exit_on_reversal_warning", "Keluar saat reversal warning", "bool"),
+        ("exit_on_momentum_weakening", "Keluar saat momentum melemah", "bool"),
+        ("momentum_weakening_min_profit_atr", "Profit minimum exit momentum (x ATR)", "float"),
+        ("partial_close_enabled", "Aktifkan partial close", "bool"),
+        ("partial_close_trigger_atr", "Partial close mulai pada profit (x ATR)", "float"),
+        ("partial_close_fraction", "Porsi volume partial close (0–1)", "float"),
         ("be_offset_points", "Break-even offset (pts)", "int"),
         ("trail_step_points", "Trailing step (pts)", "int"),
         ("max_hold_sec", "Tahan maksimum (detik)", "int"),
@@ -1007,6 +1015,15 @@ class App(ctk.CTk):
         if any(not math.isfinite(vals[key]) or vals[key] <= 0
                for key in atr_multipliers):
             raise ValueError("Semua ATR multiplier harus berupa angka positif")
+        if (any(not math.isfinite(vals[key]) or not 0 < vals[key] <= 5
+                for key in ("trend_exit_atr_factor", "risk_exit_atr_factor"))
+                or not math.isfinite(vals["momentum_weakening_min_profit_atr"])
+                or vals["momentum_weakening_min_profit_atr"] < 0
+                or not math.isfinite(vals["partial_close_trigger_atr"])
+                or vals["partial_close_trigger_atr"] <= 0
+                or not math.isfinite(vals["partial_close_fraction"])
+                or not 0 < vals["partial_close_fraction"] < 1):
+            raise ValueError("Pengaturan adaptive exit atau partial close tidak valid")
         if (not math.isfinite(vals["entry_min_score"])
                 or not 0 < vals["entry_min_score"] <= 100):
             raise ValueError("Skor entry minimum harus di antara 0 dan 100")

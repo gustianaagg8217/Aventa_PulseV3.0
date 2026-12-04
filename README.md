@@ -179,7 +179,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 ## Revisi 1 — Audit PHASE 0
 
-> Status: audit PHASE 0 selesai. PHASE 1 dan PHASE 2 sudah diterapkan secara bertahap.
+> Status: audit PHASE 0 selesai. PHASE 1, PHASE 2, dan PHASE 3 sudah diterapkan secara bertahap.
 
 ### Struktur aktual
 
@@ -297,7 +297,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 ## Revisi 1 — PHASE 2 selesai
 
 > Status: Smart Entry Confirmation diterapkan pada jalur keputusan entry yang sama.
-> PHASE 3 belum dimulai.
+> PHASE 3 telah selesai.
 
 ### Perubahan yang diterapkan
 
@@ -342,4 +342,62 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 - Confidence dan extension merupakan heuristik, belum dibuktikan meningkatkan profit atau mengurangi drawdown.
 - Validasi harga extension memakai EMA cepat dari candle terbaru dan harga tick; belum mencakup candle confirmation atau multi-timeframe.
 - Validasi margin order tetap merupakan veto terpisah pada tahap pengiriman, karena ukuran volume dan harga order final baru tersedia saat itu.
-- Integrasi berita ekonomi, partial close, dan perubahan exit belum dikerjakan.
+- Integrasi berita ekonomi dan analisis multi-timeframe masih belum dikerjakan.
+
+## Revisi 1 — PHASE 3 selesai
+
+> Status: Adaptive Exit Intelligence dan partial close sudah diterapkan dengan
+> fitur baru nonaktif secara default untuk menjaga kompatibilitas konfigurasi lama.
+
+### Perubahan yang diterapkan
+
+- `engines/intelligent_exit_engine.py`
+  - Menyesuaikan ruang trailing dan break-even berdasarkan regime, dengan
+    faktor terpisah untuk trend searah dan kondisi berisiko.
+  - Menambahkan exit saat momentum melemah setelah ambang profit minimum
+    tercapai, serta status partial close satu-kali per posisi yang dipersistenkan.
+- `aventa_pulse.py`
+  - Memvalidasi volume partial close terhadap minimum, maksimum, step, dan
+    minimum volume yang harus tersisa; hasil eksekusi diverifikasi terhadap
+    fill dan volume posisi setelah close.
+  - Menyimpan status partial-close attempt sebelum mengirim order untuk
+    mencegah duplikasi. Pada tick partial close, perubahan SL ditunda.
+  - Menolak modifikasi SL yang melanggar broker stop distance atau freeze
+    distance; modifikasi tidak boleh memperlebar risiko.
+- `aventa_pulse_gui.py`
+  - Menambahkan pengaturan adaptive exit per-regime, exit momentum melemah,
+    dan partial close.
+- `tests/test_adaptive_exit_phase3.py`
+  - Menguji exit regime-aware, momentum weakening, persistensi status,
+    validasi volume broker, posisi yang hilang setelah partial close,
+    jalur manager, dan freeze distance.
+
+### Parameter baru
+
+- `adaptive_exit_by_regime`: default `false`; faktor trend `1.25` dan faktor
+  kondisi berisiko `0.75`.
+- `exit_on_momentum_weakening`: default `false`; ambang profit minimum `0.25 ATR`.
+- `partial_close_enabled`: default `false`; pemicu `1.5 ATR`, fraksi close `0.5`.
+- Nilai default tersedia saat konfigurasi lama dimuat; konfigurasi exit baru
+  juga divalidasi sebelum digunakan.
+
+### Hasil pengujian PHASE 3
+
+- Compile Python berhasil.
+- Tes adaptive exit, market intelligence, dan tick momentum: **25 tes lulus**.
+- Seluruh 14 pemanggil `IntelligentExitEngine.evaluate` dinyatakan kompatibel
+  oleh Pylance.
+- Tes `test_mt5_execution_validation.py` terhenti pada setup baseline: **36
+  gagal** karena `aventa_pulse.ENTRY_ORDER_LATENCIES` tidak tersedia; modul
+  tersebut bukan bagian dari tes targeted PHASE 3 yang lulus.
+- Tidak ada transaksi broker live yang diuji.
+
+### Risiko tersisa
+
+- Attempt partial close dicatat sebelum pengiriman; order gagal, ambigu, atau
+  volume yang tidak valid tidak dicoba ulang otomatis untuk posisi yang sama.
+- Pengujian menggunakan mock MT5; perilaku fill parsial, stop/freeze distance,
+  dan respons broker tetap perlu diverifikasi di akun demo.
+- Perubahan faktor exit dan ambang momentum adalah heuristik, belum membuktikan
+  peningkatan profit atau penurunan drawdown.
+- Economic News Intelligence masih belum tersedia.
