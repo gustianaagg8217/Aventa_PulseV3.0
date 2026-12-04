@@ -179,7 +179,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 ## Revisi 1 — Audit PHASE 0
 
-> Status: audit PHASE 0 selesai. PHASE 1 sampai PHASE 6 sudah diterapkan secara bertahap.
+> Status: audit PHASE 0 selesai. PHASE 1 sampai PHASE 7 sudah diterapkan secara bertahap.
 
 ### Struktur aktual
 
@@ -198,7 +198,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 - Lot tetap/berbasis risiko, limit margin, rugi harian, floating loss, drawdown, jumlah trade, dan persistensi risiko harian.
 - Validasi akun real/demo, guard order ambigu, partial-fill guard, verifikasi close/SL, reconnect MT5, dan histori deal SQLite.
 - Dashboard engine, status entry/risk, posisi, performa, ekspor laporan CSV/JSON,
-  dan log streaming ke GUI.
+  delapan status intelligence, alasan keputusan, dan log streaming ke GUI.
 - Backtest training/out-of-sample, filter spread, ATR, dan pencarian parameter.
 
 ### Delapan engine revisi
@@ -249,7 +249,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 4. **PHASE 4 — Risk Intelligence**: dynamic lot lanjutan, consecutive loss, exposure, dan margin protection.
 5. **PHASE 5 — News Intelligence**: kalender/cached news, timezone broker, pre/post-news blocking.
 6. **PHASE 6 — Performance Intelligence**: analisis penuh, grouping, laporan CSV/JSON, dan rekomendasi manual.
-7. **PHASE 7 — GUI**: status delapan engine, KPI ringkas, konfigurasi baru, dan reason log.
+7. **PHASE 7 — GUI**: selesai; delapan status engine, KPI, pengaturan, dan decision log terintegrasi.
 8. **PHASE 8 — Final Validation**: regresi 87+ tes, mock MT5, integrasi, dan pengujian demo.
 
 ## Revisi 1 — PHASE 1 selesai
@@ -596,3 +596,36 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
   `aventa_pulse.ENTRY_ORDER_LATENCIES`, dan `PositionRisk`. Tes PHASE 6 yang
   terarah lulus; error suite penuh perlu ditangani terpisah dari implementasi ini.
 - Tidak ada order broker live yang dijalankan selama implementasi atau tes.
+
+## Revisi 1 — PHASE 7 selesai
+
+> Status: GUI menampilkan delapan engine intelligence sesuai spesifikasi tanpa
+> mengubah identitas visual utama.
+
+### Perubahan yang diterapkan
+
+- Tab **Mesin & Analitik** menampilkan kartu Market Regime, Spread Intelligence,
+  Entry Confirmation, Exit Intelligence, Risk Allocation, False Breakout,
+  News Intelligence, dan Performance Intelligence. Informasi momentum tetap
+  terlihat pada kartu entry.
+- Kartu menampilkan status berwarna dan rincian yang relevan: regime/confidence,
+  spread/range, keputusan dan skor entry, profil strategi aktif, status
+  false-breakout, alasan risiko/berita, serta ringkasan performa.
+- Alasan keputusan terakhir terlihat pada kartu entry. Log aplikasi mencatat
+  alasan penolakan dan entry yang berhasil; alasan numerik dinormalisasi saat
+  deduplikasi agar perubahan skor kecil tidak membanjiri log.
+- Seluruh field konfigurasi `Config` telah dicocokkan dengan daftar pengaturan
+  GUI; tidak ada field yang tertinggal atau key pengaturan yang tidak dikenal.
+- Status dari engine dipetakan ke label Indonesia yang mudah dibaca
+  (AKTIF, MENUNGGU, TERHALANG, PERINGATAN, ERROR). Status berita nonaktif
+  tetap ditampilkan sebagai NONAKTIF.
+
+### Hasil pengujian PHASE 7
+
+- Import GUI berhasil tanpa membuka window atau menghubungkan MT5; delapan
+  kartu dashboard cocok dengan delapan key status state bersama.
+- Pemeriksaan konfigurasi menemukan semua field `Config` tersedia di GUI.
+- Compile Python dan pemeriksaan syntax Pylance berhasil. Diagnostik Pylance
+  lama pada penggunaan `subprocess` di GUI dan atribut MetaTrader5 di core
+  masih ada; tidak ada perubahan terkait diagnostik tersebut.
+- Tidak ada pengujian visual interaktif atau order broker live dalam tahap ini.

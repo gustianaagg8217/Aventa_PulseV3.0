@@ -174,25 +174,45 @@ STATUS_STYLE = {
 }
 
 ENGINE_STATUS_COLORS = {
+    "ACTIVE": GREEN,
+    "WAITING": MUTED,
+    "BLOCKED": AMBER,
+    "WARNING": AMBER,
+    "ERROR": RED,
     "AKTIF": GREEN,
     "SIAP": BLUE,
     "MENUNGGU": MUTED,
     "DATA KURANG": AMBER,
     "TERHALANG": AMBER,
-    "HALTED": RED,
+    "PERINGATAN": AMBER,
     "GANGGUAN": RED,
+    "HALTED": RED,
     "NEWS DATA UNAVAILABLE": RED,
     "NONAKTIF": MUTED,
 }
 
+ENGINE_STATUS_LABELS = {
+    "ACTIVE": "AKTIF",
+    "WAITING": "MENUNGGU",
+    "BLOCKED": "TERHALANG",
+    "WARNING": "PERINGATAN",
+    "ERROR": "ERROR",
+    "SIAP": "AKTIF",
+    "DATA KURANG": "MENUNGGU",
+    "HALTED": "TERHALANG",
+    "NEWS DATA UNAVAILABLE": "ERROR",
+    "GANGGUAN": "ERROR",
+}
+
 ENGINE_CARDS = (
-    ("momentum", "ENGINE 1 · TICK MOMENTUM"),
-    ("market", "ENGINE 2 · MARKET INTELLIGENCE"),
-    ("entry", "ENGINE 3 · ADAPTIVE ENTRY"),
-    ("exit", "ENGINE 4 · INTELLIGENT EXIT"),
-    ("risk", "ENGINE 5 · RISK MANAGEMENT"),
-    ("analytics", "ENGINE 6 · PERFORMANCE ANALYTICS"),
+    ("market", "ENGINE 1 · MARKET REGIME"),
+    ("spread", "ENGINE 2 · SPREAD INTELLIGENCE"),
+    ("entry", "ENGINE 3 · ENTRY CONFIRMATION"),
+    ("exit", "ENGINE 4 · EXIT INTELLIGENCE"),
+    ("risk", "ENGINE 5 · RISK ALLOCATION"),
+    ("false_breakout", "ENGINE 6 · FALSE BREAKOUT"),
     ("news", "ENGINE 7 · NEWS INTELLIGENCE"),
+    ("analytics", "ENGINE 8 · PERFORMANCE INTELLIGENCE"),
 )
 
 
@@ -1534,23 +1554,33 @@ class App(ctk.CTk):
             f" · alur {passed_stages}/{len(entry_stages)}"
             if entry_stages else ""
         )
+        entry_decision = state.get("entry_decision", "WAITING")
+        entry_decision_label = {
+            "READY": "SIAP",
+            "BLOCKED": "TERHALANG",
+            "WAITING": "MENUNGGU",
+        }.get(entry_decision, entry_decision)
 
         details = {
-            "momentum": (
-                f"{state.get('momentum_direction', 'NEUTRAL')} · "
-                f"{state.get('momentum_strength', 'WEAK')} · "
-                f"confidence {float(state.get('momentum_confidence', 0.0)):.0f}%"
-            ),
             "market": (
                 f"{state.get('market_regime', state.get('market_condition', 'NO_DATA'))} · "
                 f"confidence {float(state.get('market_confidence', 0.0)):.0f}% · "
                 f"ADX {float(state.get('trend_strength', 0.0)):.1f} · "
-                f"spread {state.get('spread_status', 'MENUNGGU')} · "
-                f"false breakout {float(state.get('false_breakout_confidence', 0.0)):.0f}%"
+                f"{state.get('market_reason', '-')}"
+            ),
+            "spread": (
+                f"{float(state.get('spread', 0.0)):.1f} pts · "
+                f"rata-rata {float(state.get('spread_average', 0.0)):.1f} / "
+                f"maks {float(state.get('spread_maximum', 0.0)):.1f} pts · "
+                f"rasio TP {float(state.get('spread_tp_ratio', 0.0)) * 100:.1f}% · "
+                f"{state.get('spread_reason', '-')}"
             ),
             "entry": (
-                f"{state.get('entry_action', 'WAIT')} · "
+                f"{state.get('entry_action', 'WAIT')} · {entry_decision_label} · "
+                f"{state.get('momentum_direction', 'NEUTRAL')}/"
+                f"{state.get('momentum_strength', 'WEAK')} · "
                 f"score {float(state.get('entry_score', 0.0)):.1f} · "
+                f"profil {state.get('active_strategy_profile', 'SCALP')} · "
                 f"{state.get('entry_reason', '-')}{entry_pipeline}"
             ),
             "exit": (
@@ -1564,6 +1594,11 @@ class App(ctk.CTk):
                 f"margin {margin_usage:.1f}% / level {margin_level:.1f}% · "
                 f"trade {state.get('trades_day', 0)}/{CFG.max_trades_per_day}"
                 f"{risk_reason_detail}"
+            ),
+            "false_breakout": (
+                f"{'Terdeteksi' if state.get('false_breakout') else 'Tidak terdeteksi'} · "
+                f"confidence {float(state.get('false_breakout_confidence', 0.0)):.0f}% · "
+                f"{state.get('false_breakout_reason', '-')}"
             ),
             "analytics": (
                 f"{closed_deals} deal tutup · net {net_profit:+,.2f} · "
@@ -1580,8 +1615,9 @@ class App(ctk.CTk):
         statuses = state.get("engine_status", {})
         for key, widgets in self.engine_cards.items():
             status = statuses.get(key, "MENUNGGU")
+            status_label = ENGINE_STATUS_LABELS.get(status, status)
             widgets["status"].configure(
-                text=status,
+                text=status_label,
                 text_color=ENGINE_STATUS_COLORS.get(status, MUTED),
             )
             widgets["detail"].configure(text=details[key])

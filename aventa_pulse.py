@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -351,10 +352,10 @@ def _default_state() -> dict:
         "momentum_acceleration_state": "STEADY", "momentum_exhausted": False,
         "coordinator_status": "WAITING", "coordinator_reason": "-",
         "engine_status": {
-            "momentum": "MENUNGGU", "market": "MENUNGGU",
-            "entry": "MENUNGGU", "exit": "MENUNGGU",
-            "risk": "MENUNGGU", "analytics": "MENUNGGU",
-            "news": "MENUNGGU",
+            "market": "WAITING", "spread": "WAITING",
+            "entry": "WAITING", "exit": "WAITING",
+            "risk": "WAITING", "false_breakout": "WAITING",
+            "news": "WAITING", "analytics": "WAITING",
         },
         "news_status": "MENUNGGU", "news_detail": "Menunggu data kalender",
         "market_direction": "NEUTRAL", "market_condition": "NO_DATA",
@@ -368,7 +369,7 @@ def _default_state() -> dict:
         "spread_atr_ratio": 0.0, "spread_tp_ratio": 0.0,
         "market_quality_score": 0.0, "entry_score": 0.0,
         "entry_decision": "WAITING", "entry_reason": "-",
-        "entry_action": "WAIT",
+        "entry_action": "WAIT", "active_strategy_profile": "SCALP",
         "entry_stages": {},
         "ticks": 0, "trades_hour": 0, "positions": [],
         "performance": {}, "performance_report": {},
@@ -2978,9 +2979,10 @@ class PulseEngine(threading.Thread):
                         else:
                             entry_action = "REJECT"
                             entry_status = f"ORDER {decision.direction} gagal"
+                            entry_reason = "order gagal; periksa log eksekusi"
                             entry_stages["execution_validation"] = {
                                 "status": "ERROR",
-                                "reason": "order gagal; periksa log eksekusi",
+                                "reason": entry_reason,
                             }
                             entry_stages["final"] = {
                                 "status": "REJECT", "reason": entry_status
@@ -3010,36 +3012,65 @@ class PulseEngine(threading.Thread):
                 analytics_direction = (
                     side if side in ("BUY", "SELL") else "NEUTRAL"
                 )
+                decision_reason = str(entry_reason or "Tidak diketahui")
                 decision_key = (
-                    entry_action, analytics_direction, str(entry_reason or "-"),
+                    entry_action, analytics_direction,
+                    re.sub(r"\d+(?:\.\d+)?", "#", decision_reason).casefold(),
                     str(market.regime),
                 )
                 if decision_key != self._last_analytics_decision_key:
                     self._last_analytics_decision_key = decision_key
                     if entry_action == "REJECT":
+                        log.warning(
+                            "[ENTRY] %s ditolak | profile=%s regime=%s "
+                            "score=%.1f | alasan=%s",
+                            analytics_direction, entry_profile, market.regime,
+                            entry_score, decision_reason,
+                        )
                         try:
                             analytics.record_entry_decision(
                                 acc.login, acc.server, CFG.magic, CFG.symbol,
                                 int(time.time() * 1000), analytics_direction,
-                                entry_action, str(entry_reason or "Tidak diketahui"),
+                                entry_action, decision_reason,
                                 str(market.regime), entry_score, spread_pts,
                             )
                         except (TypeError, ValueError) as exc:
                             log.exception(
                                 "Keputusan entry analytics tidak valid: %s", exc
                             )
+                    elif (entry_action in ("BUY", "SELL")
+                          and entry_status.startswith("ORDER")
+                          and "berhasil" in entry_status):
+                        log.info(
+                            "[ENTRY] %s dipilih | profile=%s regime=%s "
+                            "score=%.1f | alasan=%s",
+                            entry_action, entry_profile, market.regime,
+                            entry_score, decision_reason,
+                        )
                 engine_status = {
-                    "momentum": "AKTIF",
-                    "market": "AKTIF" if market.available else "DATA KURANG",
+                    "market": "ACTIVE" if market.available else "WAITING",
+                    "spread": spread_intelligence.status,
                     "entry": (
-                        "SIAP" if entry_decision == "READY" else
-                        "TERHALANG" if entry_decision == "BLOCKED" else
-                        "MENUNGGU"
+                        "ACTIVE" if entry_decision == "READY" else
+                        "BLOCKED" if entry_decision == "BLOCKED" else "WAITING"
                     ),
-                    "exit": "AKTIF" if exit_states else "SIAP",
-                    "risk": "HALTED" if halted or guard else "AKTIF",
-                    "analytics": analytics_health,
-                    "news": news_decision.status,
+                    "exit": "ACTIVE" if positions else "WAITING",
+                    "risk": "BLOCKED" if halted or guard else "ACTIVE",
+                    "false_breakout": (
+                        "WARNING" if market.false_breakout else
+                        "ACTIVE" if market.available else "WAITING"
+                    ),
+                    "analytics": (
+                        "ACTIVE" if analytics_health == "AKTIF" else
+                        "ERROR" if analytics_health in ("GANGGUAN", "ERROR")
+                        else "WAITING"
+                    ),
+                    "news": (
+                        "ERROR" if news_decision.status == "NEWS DATA UNAVAILABLE"
+                        else "BLOCKED" if news_decision.status == "TERHALANG"
+                        else "ACTIVE" if news_decision.status == "AKTIF"
+                        else "WAITING"
+                    ),
                 }
                 sh.publish(
                     status="HALTED" if halted or guard else "RUNNING",
@@ -3083,6 +3114,7 @@ class PulseEngine(threading.Thread):
                         if math.isfinite(spread_intelligence.tp_ratio) else 0.0
                     ),
                     market_quality_score=market.market_quality_score,
+                    active_strategy_profile=entry_profile,
                     entry_score=entry_score, entry_decision=entry_decision,
                     entry_action=entry_action,
                     entry_reason=entry_reason,
