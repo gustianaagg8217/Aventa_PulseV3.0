@@ -138,6 +138,11 @@ class Config:
     max_portfolio_risk_pct: float = 0.0  # 0 = nonaktif; risiko total sampai SL
     consecutive_loss_limit: int = 0      # 0 = nonaktif
     consecutive_loss_cooldown_sec: float = 300.0
+    news_filter_enabled: bool = False
+    news_data_required: bool = False
+    news_pre_block_minutes: int = 15
+    news_post_block_minutes: int = 15
+    news_refresh_interval_sec: int = 300
     close_all_profit: float = 5.0   # profit basket untuk close all; 0 = mati
     session_start_hour: int = 7     # jam server broker
     session_end_hour: int = 20
@@ -152,7 +157,9 @@ CFG = Config()
 # Parameter yang tidak boleh diubah saat bot sedang berjalan
 LOCKED_WHEN_RUNNING = {"symbol", "magic", "terminal_path",
                        "window_ticks", "preserve_positions_on_start",
-                       "broker_utc_offset_hours", "allow_live_trading"}
+                       "broker_utc_offset_hours", "allow_live_trading",
+                       "news_filter_enabled", "news_data_required",
+                       "news_refresh_interval_sec"}
 
 
 def _is_temporary_risk_halt(reason: str) -> bool:
@@ -346,7 +353,9 @@ def _default_state() -> dict:
             "momentum": "MENUNGGU", "market": "MENUNGGU",
             "entry": "MENUNGGU", "exit": "MENUNGGU",
             "risk": "MENUNGGU", "analytics": "MENUNGGU",
+            "news": "MENUNGGU",
         },
+        "news_status": "MENUNGGU", "news_detail": "Menunggu data kalender",
         "market_direction": "NEUTRAL", "market_condition": "NO_DATA",
         "trend_strength": 0.0, "volatility_level": "UNKNOWN",
         "reversal_warning": False, "false_breakout": False,
@@ -799,6 +808,19 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
             or not math.isfinite(settings.consecutive_loss_cooldown_sec)
             or settings.consecutive_loss_cooldown_sec <= 0):
         raise ValueError("Pengaturan consecutive loss tidak valid")
+    if (not isinstance(settings.news_filter_enabled, bool)
+            or not isinstance(settings.news_data_required, bool)
+            or (settings.news_data_required and not settings.news_filter_enabled)
+            or isinstance(settings.news_pre_block_minutes, bool)
+            or not isinstance(settings.news_pre_block_minutes, int)
+            or not 0 <= settings.news_pre_block_minutes <= 1440
+            or isinstance(settings.news_post_block_minutes, bool)
+            or not isinstance(settings.news_post_block_minutes, int)
+            or not 0 <= settings.news_post_block_minutes <= 1440
+            or isinstance(settings.news_refresh_interval_sec, bool)
+            or not isinstance(settings.news_refresh_interval_sec, int)
+            or not 30 <= settings.news_refresh_interval_sec <= 3600):
+        raise ValueError("Pengaturan News Intelligence tidak valid")
     integer_positive = (
         settings.window_ticks, settings.max_positions,
         settings.max_trades_per_hour, settings.max_hold_sec,
@@ -852,6 +874,8 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
             settings.adaptive_exit_by_regime,
             settings.exit_on_momentum_weakening,
             settings.partial_close_enabled,
+            settings.news_filter_enabled,
+            settings.news_data_required,
             settings.allow_live_trading)):
         raise ValueError("Pengaturan boolean tidak valid")
 
@@ -1881,6 +1905,17 @@ class PulseEngine(threading.Thread):
         self._latest_loss_msc = None
         self._loss_history_available = False
 
+    def _evaluate_news(self):
+        return self.coordinator.news_intelligence_engine.evaluate(
+            enabled=CFG.news_filter_enabled,
+            data_required=CFG.news_data_required,
+            symbol=CFG.symbol,
+            now_utc=datetime.now(timezone.utc),
+            broker_utc_offset_hours=CFG.broker_utc_offset_hours,
+            pre_block_minutes=CFG.news_pre_block_minutes,
+            post_block_minutes=CFG.news_post_block_minutes,
+        )
+
     def run(self) -> None:
         failed = False
         self.shared.publish(status="CONNECTING", symbol=CFG.symbol)
@@ -1888,12 +1923,16 @@ class PulseEngine(threading.Thread):
             _validate_engine_settings()
             _warn_effective_levels()
             _log_hybrid_status()
+            self.coordinator.news_intelligence_engine.start(
+                CFG.news_filter_enabled, CFG.news_refresh_interval_sec
+            )
             account = connect()
             self._loop(account.login, account.server)
         except Exception:
             failed = True
             log.exception("Engine berhenti karena error")
         finally:
+            self.coordinator.news_intelligence_engine.stop()
             cancelled_commands = []
             while True:
                 try:
@@ -2344,7 +2383,16 @@ class PulseEngine(threading.Thread):
                 if now - last_pub >= 1.0:
                     a = mt5.account_info()
                     if a:
-                        sh.publish(equity=a.equity, balance=a.balance)
+                        state = sh.snapshot()
+                        engine_status = dict(state.get("engine_status", {}))
+                        news_decision = self._evaluate_news()
+                        engine_status["news"] = news_decision.status
+                        sh.publish(
+                            equity=a.equity, balance=a.balance,
+                            engine_status=engine_status,
+                            news_status=news_decision.status,
+                            news_detail=news_decision.detail,
+                        )
                     last_pub = now
                 time.sleep(CFG.loop_sleep)
                 continue
@@ -2577,6 +2625,9 @@ class PulseEngine(threading.Thread):
             cooldown_left = max(0.0, CFG.cooldown_sec - (now - last_trade_ts))
 
             blocked = []
+            news_decision = self._evaluate_news()
+            if news_decision.blocking_reason:
+                blocked.append(news_decision.blocking_reason)
             if guard is not None:
                 blocked.append("status transaksi belum diverifikasi operator")
             if not session_active:
@@ -2909,6 +2960,7 @@ class PulseEngine(threading.Thread):
                     "exit": "AKTIF" if exit_states else "SIAP",
                     "risk": "HALTED" if halted or guard else "AKTIF",
                     "analytics": analytics_health,
+                    "news": news_decision.status,
                 }
                 sh.publish(
                     status="HALTED" if halted or guard else "RUNNING",
@@ -2926,6 +2978,8 @@ class PulseEngine(threading.Thread):
                     coordinator_status=coordinator_status,
                     coordinator_reason=coordinator_reason,
                     engine_status=engine_status,
+                    news_status=news_decision.status,
+                    news_detail=news_decision.detail,
                     market_direction=market.direction,
                     market_condition=market.condition,
                     market_regime=market.regime,

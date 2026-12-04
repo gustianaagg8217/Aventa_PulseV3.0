@@ -179,7 +179,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 ## Revisi 1 — Audit PHASE 0
 
-> Status: audit PHASE 0 selesai. PHASE 1 sampai PHASE 4 sudah diterapkan secara bertahap.
+> Status: audit PHASE 0 selesai. PHASE 1 sampai PHASE 5 sudah diterapkan secara bertahap.
 
 ### Struktur aktual
 
@@ -473,3 +473,67 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
   menolak entry baru; posisi tidak ditutup otomatis oleh pemeriksaan ini.
 - Tidak ada forward test MT5/demo untuk mengevaluasi perilaku broker atau
   kualitas hasil strategi.
+
+## Revisi 1 — PHASE 5 selesai
+
+> Status: News Intelligence mengambil kalender berdampak tinggi dari API resmi
+> Trading Economics. Filter entry baru nonaktif secara default.
+
+### Perubahan yang diterapkan
+
+- `engines/news_intelligence_engine.py`
+  - Mengambil kalender JSON melalui endpoint resmi Trading Economics dengan
+    header `Authorization`; API key tidak dimasukkan ke file konfigurasi atau URL.
+  - Menyegarkan kalender pada thread latar belakang dan mempertahankan cache
+    in-memory di antara pembaruan, bukan mengakses jaringan pada loop tick.
+  - Menggunakan event `Importance=3` dengan waktu pasti (`DateSpan=0`) saja.
+    Waktu API yang didokumentasikan sebagai UTC dinormalisasi ke UTC sebelum
+    dibandingkan dengan jendela berita.
+  - Memetakan berita ke mata uang symbol yang dikenali; mata uang event diambil
+    dari field API atau dipetakan dari negara untuk data yang tidak menyediakan
+    kode mata uang.
+  - Mengubah waktu event ke waktu broker berdasarkan `broker_utc_offset_hours`
+    untuk status GUI.
+- `engines/master_coordinator.py` dan `aventa_pulse.py`
+  - Meneruskan status News Engine ke jalur keputusan entry yang sama.
+  - Memblokir entry baru dalam jendela pre/post yang dipilih; posisi terbuka
+    tidak ditutup karena rilis berita.
+  - Menampilkan `NEWS DATA UNAVAILABLE` jika API key tidak tersedia, request
+    gagal, atau payload kalender tidak dapat divalidasi. Jika opsi data wajib
+    aktif, status tersebut menjadi veto entry.
+- `aventa_pulse_gui.py`
+  - Menambahkan kartu ENGINE 7 · NEWS INTELLIGENCE serta pengaturan filter,
+    kewajiban data, jendela pre/post, dan interval refresh.
+- `tests/test_news_intelligence_phase5.py`
+  - Menguji validasi event berdampak tinggi, cache, API key environment,
+    status unavailable, pemetaan mata uang, jendela pre/post dan konfigurasi.
+
+### Pengaturan dan prasyarat
+
+- `news_filter_enabled`: default `false`.
+- `news_data_required`: default `false`; bila diaktifkan bersama filter berita,
+  entry baru diblokir ketika kalender unavailable.
+- `news_pre_block_minutes` dan `news_post_block_minutes`: default masing-masing
+  `15`, rentang `0–1440`.
+- `news_refresh_interval_sec`: default `300`, rentang `30–3600`.
+- Trading Economics mensyaratkan subscription/API key sesuai paketnya.
+  Simpan key sebagai environment variable `TRADING_ECONOMICS_API_KEY`, bukan di
+  `aventa_pulse_config.json` atau source code. Atur environment variable pada
+  lingkungan proses yang menjalankan aplikasi; hindari mengetik nilai key
+  langsung sebagai argumen command line agar tidak tertinggal di shell history.
+
+- Negara yang tidak memiliki pemetaan mata uang di engine tidak digunakan untuk
+  memblokir pair yang mata uangnya dikenali; simbol yang tidak mengandung kode
+  mata uang dikenali akan mempertimbangkan semua event berdampak tinggi.
+- Offset broker menggunakan nilai tetap `broker_utc_offset_hours`; perubahan
+  daylight-saving perlu disesuaikan oleh pengguna. Event dengan waktu estimasi
+  (`DateSpan` selain 0) tidak dipakai karena jam rilisnya tidak pasti.
+
+### Hasil pengujian PHASE 5
+
+- Compile Python dan pemeriksaan syntax Pylance untuk file yang diubah berhasil.
+- Tes News Intelligence dan regresi risk, exit, market, serta momentum:
+  **42 tes lulus**.
+- Tidak ada request API live atau order broker yang dijalankan selama tes;
+  koneksi kalender operasional memerlukan API key dan paket Trading Economics
+  yang sesuai.

@@ -3,6 +3,7 @@ from typing import Callable, Dict, List, Optional
 from engines.adaptive_entry_engine import AdaptiveEntryDecision, AdaptiveEntryEngine
 from engines.intelligent_exit_engine import ExitDecision, IntelligentExitEngine
 from engines.market_intelligence_engine import MarketIntelligenceEngine, MarketResult
+from engines.news_intelligence_engine import NewsIntelligenceEngine
 from engines.performance_analytics_engine import PerformanceAnalyticsEngine
 from engines.risk_management_engine import (
     ConsecutiveLossDecision,
@@ -21,6 +22,7 @@ class MasterEngineCoordinator:
         self.market_engine = MarketIntelligenceEngine()
         self.adaptive_entry_engine = AdaptiveEntryEngine()
         self.intelligent_exit_engine = IntelligentExitEngine()
+        self.news_intelligence_engine = NewsIntelligenceEngine()
         self.risk_management_engine = RiskManagementEngine()
         self.performance_analytics_engine = PerformanceAnalyticsEngine()
 

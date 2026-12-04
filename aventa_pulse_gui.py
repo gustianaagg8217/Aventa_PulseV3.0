@@ -138,6 +138,13 @@ SETTINGS = [
         ("session_end_hour", "Sesi selesai (jam server)", "int"),
         ("broker_utc_offset_hours", "Offset UTC server broker (jam)", "float"),
     ]),
+    ("News Intelligence", [
+        ("news_filter_enabled", "Aktifkan filter berita berdampak tinggi", "bool"),
+        ("news_data_required", "Blokir entry jika data berita unavailable", "bool"),
+        ("news_pre_block_minutes", "Blokir sebelum berita (menit)", "int"),
+        ("news_post_block_minutes", "Blokir sesudah berita (menit)", "int"),
+        ("news_refresh_interval_sec", "Refresh kalender (detik, min 30)", "int"),
+    ]),
     ("Hybrid", [
         ("hybrid_enabled", "Aktifkan mode Hybrid (profil TREND)", "bool"),
         ("hybrid_min_adx", "ADX minimum profil TREND", "float"),
@@ -173,6 +180,8 @@ ENGINE_STATUS_COLORS = {
     "TERHALANG": AMBER,
     "HALTED": RED,
     "GANGGUAN": RED,
+    "NEWS DATA UNAVAILABLE": RED,
+    "NONAKTIF": MUTED,
 }
 
 ENGINE_CARDS = (
@@ -182,6 +191,7 @@ ENGINE_CARDS = (
     ("exit", "ENGINE 4 · INTELLIGENT EXIT"),
     ("risk", "ENGINE 5 · RISK MANAGEMENT"),
     ("analytics", "ENGINE 6 · PERFORMANCE ANALYTICS"),
+    ("news", "ENGINE 7 · NEWS INTELLIGENCE"),
 )
 
 
@@ -493,7 +503,7 @@ class App(ctk.CTk):
         inner.grid(row=0, column=0, sticky="nsew")
         for col in range(3):
             inner.grid_columnconfigure(col, weight=1, uniform="engine")
-        inner.grid_rowconfigure((0, 1), weight=1)
+        inner.grid_rowconfigure((0, 1, 2), weight=1)
 
         self.engine_cards = {}
         for index, (key, title) in enumerate(ENGINE_CARDS):
@@ -1075,6 +1085,11 @@ class App(ctk.CTk):
                 or not math.isfinite(vals["consecutive_loss_cooldown_sec"])
                 or vals["consecutive_loss_cooldown_sec"] <= 0):
             raise ValueError("Batas exposure atau consecutive loss tidak valid")
+        if (vals["news_data_required"] and not vals["news_filter_enabled"]
+                or not 0 <= vals["news_pre_block_minutes"] <= 1440
+                or not 0 <= vals["news_post_block_minutes"] <= 1440
+                or not 30 <= vals["news_refresh_interval_sec"] <= 3600):
+            raise ValueError("Pengaturan News Intelligence tidak valid")
         if vals["be_offset_points"] < 0 or vals["trail_step_points"] < 0:
             raise ValueError("Offset break-even dan trailing step tidak boleh negatif")
         if (not math.isfinite(vals["loop_sleep"])
@@ -1533,6 +1548,10 @@ class App(ctk.CTk):
                 f"{profit_factor:.2f}" if profit_factor is not None
                 else f"{closed_deals} deal tutup · net {net_profit:+,.2f} · "
                      f"win {win_rate:.1f}% · PF —"
+            ),
+            "news": (
+                f"{state.get('news_detail', 'Menunggu data kalender')} · "
+                f"filter {'aktif' if CFG.news_filter_enabled else 'nonaktif'}"
             ),
         }
         statuses = state.get("engine_status", {})
