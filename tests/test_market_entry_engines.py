@@ -148,6 +148,61 @@ class AdaptiveEntryEngineTests(unittest.TestCase):
         self.assertEqual(low_score.status, "BLOCKED")
         self.assertLess(low_score.score, 90.0)
 
+    def test_records_layered_stages_and_wait_action(self):
+        adaptive = AdaptiveEntryEngine()
+        market = MarketIntelligenceEngine().analyze(rising_rates())
+        ready = adaptive.evaluate(
+            buy_momentum(), market, [], 70.0, WEIGHTS,
+            current_price=market.fast_ema_value,
+            max_extension_atr=1.0,
+            minimum_momentum_confidence=55.0,
+        )
+        self.assertEqual(ready.action, "BUY")
+        self.assertEqual(ready.stages["risk_validation"]["status"], "PASS")
+        self.assertEqual(ready.stages["execution_validation"]["status"], "PASS")
+        self.assertEqual(ready.stages["final"]["status"], "READY")
+
+        waiting = adaptive.evaluate(
+            MomentumResult(
+                None, "NEUTRAL", "WEAK", 0.0, 0.0, 0.0, 0.0,
+                "STEADY", False, 0,
+            ),
+            market, [], 70.0, WEIGHTS,
+        )
+        self.assertEqual(waiting.action, "WAIT")
+
+    def test_vetoes_risk_and_blocks_late_entry(self):
+        adaptive = AdaptiveEntryEngine()
+        market = MarketIntelligenceEngine().analyze(rising_rates())
+        risk_veto = adaptive.evaluate(
+            buy_momentum(), market, [], 70.0, WEIGHTS,
+            risk_blocking_reasons=["batas rugi harian"],
+        )
+        self.assertEqual(risk_veto.action, "REJECT")
+        self.assertEqual(risk_veto.stages["risk_validation"]["status"], "VETO")
+
+        late = adaptive.evaluate(
+            buy_momentum(), market, [], 70.0, WEIGHTS,
+            current_price=market.fast_ema_value + market.atr * 2.0,
+            max_extension_atr=1.0,
+        )
+        self.assertEqual(late.status, "BLOCKED")
+        self.assertIn("menjauh", late.reason)
+        self.assertEqual(late.stages["execution_validation"]["status"], "BLOCKED")
+
+    def test_rejects_weak_momentum_confidence(self):
+        market = MarketIntelligenceEngine().analyze(rising_rates())
+        weak = MomentumResult(
+            "BUY", "BUY", "WEAK", 40.0, 10.0, 0.8, 1.0,
+            "ACCELERATING", False, 20,
+        )
+        decision = AdaptiveEntryEngine().evaluate(
+            weak, market, [], 0.0, WEIGHTS,
+            minimum_momentum_confidence=55.0,
+        )
+        self.assertEqual(decision.status, "BLOCKED")
+        self.assertIn("confidence momentum", decision.reason)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -16,10 +16,17 @@ class AdaptiveEntryDecision:
     score: float
     reason: str
     components: dict = field(default_factory=dict)
+    stages: dict = field(default_factory=dict)
 
     @property
     def allowed(self) -> bool:
         return self.status == "READY" and self.direction in ("BUY", "SELL")
+
+    @property
+    def action(self) -> str:
+        if self.allowed:
+            return self.direction or "REJECT"
+        return "WAIT" if self.status == "WAITING" else "REJECT"
 
 
 def _ramp(value: float, low: float, high: float) -> float:
@@ -42,43 +49,112 @@ class AdaptiveEntryEngine:
     def evaluate(self, momentum: MomentumResult, market: MarketResult,
                  blocking_reasons: List[str], minimum_score: float,
                  weights: Dict[str, float],
-                 neutral_min_adx: float = 0.0) -> AdaptiveEntryDecision:
-        if blocking_reasons:
-            return AdaptiveEntryDecision(
-                "BLOCKED", momentum.signal, 0.0, ", ".join(blocking_reasons)
-            )
+                 neutral_min_adx: float = 0.0,
+                 current_price: Optional[float] = None,
+                 max_extension_atr: float = 0.0,
+                 minimum_momentum_confidence: float = 0.0,
+                 risk_blocking_reasons: Optional[List[str]] = None,
+                 ) -> AdaptiveEntryDecision:
+        stages = {
+            "initial_signal": {"status": "WAITING", "reason": "menunggu sinyal"},
+            "market_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "trend_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "momentum_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "structure_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "execution_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "risk_validation": {"status": "WAITING", "reason": "belum diperiksa"},
+            "final": {"status": "WAITING", "reason": "belum diputuskan"},
+        }
         if momentum.signal not in ("BUY", "SELL"):
+            stages["initial_signal"] = {
+                "status": "WAITING", "reason": "menunggu sinyal momentum"
+            }
             return AdaptiveEntryDecision(
-                "WAITING", None, 0.0, "menunggu sinyal momentum"
+                "WAITING", None, 0.0, "menunggu sinyal momentum", {}, stages
             )
+        stages["initial_signal"] = {
+            "status": "PASS", "reason": f"sinyal awal {momentum.signal}"
+        }
+        if risk_blocking_reasons:
+            stages["risk_validation"] = {
+                "status": "VETO", "reason": ", ".join(risk_blocking_reasons)
+            }
+            stages["final"] = {
+                "status": "REJECT",
+                "reason": stages["risk_validation"]["reason"],
+            }
+            return AdaptiveEntryDecision(
+                "BLOCKED", momentum.signal, 0.0,
+                stages["risk_validation"]["reason"], {}, stages,
+            )
+        stages["risk_validation"] = {
+            "status": "PASS",
+            "reason": "batas portfolio lolos; margin order tetap divalidasi sebelum kirim",
+        }
         if not market.available:
+            stages["market_validation"] = {
+                "status": "BLOCKED", "reason": "data market belum valid"
+            }
+            stages["final"] = {"status": "REJECT", "reason": "data market belum valid"}
             return AdaptiveEntryDecision(
-                "BLOCKED", momentum.signal, 0.0, "data market belum valid"
+                "BLOCKED", momentum.signal, 0.0, "data market belum valid", {}, stages
             )
-        if blocking_reasons:
+        if (not math.isfinite(market.confidence)
+                or not 0 <= market.confidence <= 100
+                or not math.isfinite(market.trend_strength)
+                or not math.isfinite(market.volatility_ratio)):
+            stages["market_validation"] = {
+                "status": "BLOCKED", "reason": "data market tidak valid"
+            }
+            stages["final"] = {
+                "status": "REJECT", "reason": "data market tidak valid"
+            }
             return AdaptiveEntryDecision(
-                "BLOCKED", momentum.signal, 0.0, ", ".join(blocking_reasons)
+                "BLOCKED", momentum.signal, 0.0, "data market tidak valid", {}, stages
+            )
+        stages["market_validation"] = {
+            "status": "PASS",
+            "reason": f"regime {market.regime} · confidence {market.confidence:.0f}%",
+        }
+        if (not math.isfinite(minimum_momentum_confidence)
+                or not 0 <= minimum_momentum_confidence <= 100
+                or not math.isfinite(momentum.confidence)
+                or not 0 <= momentum.confidence <= 100):
+            stages["momentum_validation"] = {
+                "status": "BLOCKED", "reason": "confidence momentum tidak valid"
+            }
+            stages["final"] = {
+                "status": "REJECT", "reason": stages["momentum_validation"]["reason"]
+            }
+            return AdaptiveEntryDecision(
+                "BLOCKED", momentum.signal, 0.0,
+                stages["momentum_validation"]["reason"], {}, stages,
             )
 
         components = self._components(momentum, market)
         expected_weights = set(components)
         if set(weights) != expected_weights:
+            stages["final"] = {
+                "status": "REJECT", "reason": "konfigurasi bobot entry tidak lengkap"
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, 0.0, "konfigurasi bobot entry tidak lengkap",
-                components,
+                components, stages,
             )
         try:
             valid_weights = {key: float(weights[key]) for key in components}
         except (TypeError, ValueError, OverflowError):
+            stages["final"] = {"status": "REJECT", "reason": "bobot entry tidak valid"}
             return AdaptiveEntryDecision(
-                "BLOCKED", momentum.signal, 0.0, "bobot entry tidak valid",
-                components,
+                "BLOCKED", momentum.signal, 0.0, "bobot entry tidak valid", components,
+                stages,
             )
         if any(not math.isfinite(value) or value <= 0
                for value in valid_weights.values()):
+            stages["final"] = {"status": "REJECT", "reason": "bobot entry tidak valid"}
             return AdaptiveEntryDecision(
-                "BLOCKED", momentum.signal, 0.0, "bobot entry tidak valid",
-                components,
+                "BLOCKED", momentum.signal, 0.0, "bobot entry tidak valid", components,
+                stages,
             )
         total_weight = sum(valid_weights.values())
         score = sum(
@@ -88,52 +164,189 @@ class AdaptiveEntryEngine:
         score = max(0.0, min(100.0, score))
 
         if market.volatility_level in ("LOW", "HIGH"):
+            stages["market_validation"] = {
+                "status": "BLOCKED",
+                "reason": f"volatilitas {market.volatility_level.lower()} tidak layak",
+            }
+            stages["final"] = {
+                "status": "REJECT", "reason": stages["market_validation"]["reason"]
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, score,
-                f"volatilitas {market.volatility_level.lower()} tidak layak",
-                components,
+                stages["market_validation"]["reason"], components, stages,
             )
         if momentum.exhausted:
+            stages["momentum_validation"] = {
+                "status": "BLOCKED", "reason": "momentum mengalami exhaustion"
+            }
+            stages["final"] = {
+                "status": "REJECT", "reason": stages["momentum_validation"]["reason"]
+            }
+            return AdaptiveEntryDecision(
+                "BLOCKED", momentum.signal, score, stages["momentum_validation"]["reason"],
+                components, stages,
+            )
+        if momentum.confidence < minimum_momentum_confidence:
+            stages["momentum_validation"] = {
+                "status": "BLOCKED",
+                "reason": (
+                    f"confidence momentum {momentum.confidence:.1f} di bawah "
+                    f"minimum {minimum_momentum_confidence:.1f}"
+                ),
+            }
+            stages["final"] = {
+                "status": "REJECT", "reason": stages["momentum_validation"]["reason"]
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, score,
-                "momentum mengalami exhaustion", components,
+                stages["momentum_validation"]["reason"], components, stages,
             )
+        stages["momentum_validation"] = {
+            "status": "PASS",
+            "reason": f"confidence {momentum.confidence:.1f}%",
+        }
         if (math.isfinite(neutral_min_adx) and neutral_min_adx > 0
                 and market.direction == "NEUTRAL"
                 and market.trend_strength < neutral_min_adx):
+            stages["trend_validation"] = {
+                "status": "BLOCKED",
+                "reason": (
+                    f"pasar netral dengan ADX {market.trend_strength:.1f} "
+                    f"< {neutral_min_adx:.1f}"
+                ),
+            }
+            stages["final"] = {
+                "status": "REJECT", "reason": stages["trend_validation"]["reason"]
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, score,
-                f"pasar netral dengan ADX {market.trend_strength:.1f} "
-                f"< {neutral_min_adx:.1f}", components,
+                stages["trend_validation"]["reason"], components, stages,
             )
         if (market.direction in ("BUY", "SELL")
                 and market.direction != momentum.signal
                 and market.trend_strength >= 25):
+            stages["trend_validation"] = {
+                "status": "BLOCKED", "reason": "arah sinyal berlawanan dengan tren kuat"
+            }
+            stages["final"] = {
+                "status": "REJECT", "reason": stages["trend_validation"]["reason"]
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, score,
-                "arah sinyal berlawanan dengan tren kuat", components,
+                stages["trend_validation"]["reason"], components, stages,
             )
+        stages["trend_validation"] = {
+            "status": "PASS", "reason": f"trend {market.direction}/{market.trend_strength:.1f}"
+        }
         if (market.false_breakout
                 and market.false_breakout_direction == momentum.signal):
+            stages["structure_validation"] = {
+                "status": "BLOCKED",
+                "reason": (
+                    f"false breakout terdeteksi "
+                    f"(confidence {market.false_breakout_confidence:.0f}%)"
+                ),
+            }
+            stages["final"] = {
+                "status": "REJECT",
+                "reason": stages["structure_validation"]["reason"],
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, score,
-                "terdeteksi false breakout pada arah sinyal", components,
+                stages["structure_validation"]["reason"], components, stages,
+            )
+        stages["structure_validation"] = {
+            "status": "PASS",
+            "reason": f"struktur {market.structure_direction}",
+        }
+        if max_extension_atr < 0 or not math.isfinite(max_extension_atr):
+            stages["execution_validation"] = {
+                "status": "BLOCKED", "reason": "batas entry extension tidak valid"
+            }
+            stages["final"] = {
+                "status": "REJECT",
+                "reason": stages["execution_validation"]["reason"],
+            }
+            return AdaptiveEntryDecision(
+                "BLOCKED", momentum.signal, score,
+                stages["execution_validation"]["reason"], components, stages,
+            )
+        if max_extension_atr > 0 and current_price is not None:
+            if (not math.isfinite(current_price) or current_price <= 0
+                    or not math.isfinite(market.fast_ema_value)
+                    or market.fast_ema_value <= 0
+                    or not math.isfinite(market.atr) or market.atr <= 0):
+                stages["execution_validation"] = {
+                    "status": "BLOCKED", "reason": "data harga/EMA/ATR untuk entry tidak valid"
+                }
+                stages["final"] = {
+                    "status": "REJECT",
+                    "reason": stages["execution_validation"]["reason"],
+                }
+                return AdaptiveEntryDecision(
+                    "BLOCKED", momentum.signal, score,
+                    stages["execution_validation"]["reason"], components, stages,
+                )
+            extension = (
+                (current_price - market.fast_ema_value)
+                if momentum.signal == "BUY"
+                else (market.fast_ema_value - current_price)
+            ) / market.atr
+            if extension > max_extension_atr:
+                stages["execution_validation"] = {
+                    "status": "BLOCKED",
+                    "reason": (
+                        f"harga sudah menjauh {extension:.2f} ATR dari EMA cepat "
+                        f"(maks {max_extension_atr:.2f})"
+                    ),
+                }
+                stages["final"] = {
+                    "status": "REJECT",
+                    "reason": stages["execution_validation"]["reason"],
+                }
+                return AdaptiveEntryDecision(
+                    "BLOCKED", momentum.signal, score,
+                    stages["execution_validation"]["reason"], components, stages,
+                )
+        stages["execution_validation"] = {
+            "status": "PASS", "reason": "harga dan eksekusi layak"
+        }
+        if blocking_reasons:
+            stages["execution_validation"] = {
+                "status": "BLOCKED", "reason": ", ".join(blocking_reasons)
+            }
+            stages["final"] = {
+                "status": "REJECT",
+                "reason": stages["execution_validation"]["reason"],
+            }
+            return AdaptiveEntryDecision(
+                "BLOCKED", momentum.signal, score,
+                stages["execution_validation"]["reason"], components, stages,
             )
         if not math.isfinite(minimum_score) or not 0 <= minimum_score <= 100:
+            stages["final"] = {
+                "status": "REJECT", "reason": "ambang entry score tidak valid"
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, score,
-                "ambang entry score tidak valid", components,
+                stages["final"]["reason"], components, stages,
             )
         if score < minimum_score:
+            stages["final"] = {
+                "status": "REJECT",
+                "reason": f"entry score {score:.1f} di bawah ambang {minimum_score:.1f}",
+            }
             return AdaptiveEntryDecision(
                 "BLOCKED", momentum.signal, score,
-                f"entry score {score:.1f} di bawah ambang {minimum_score:.1f}",
-                components,
+                stages["final"]["reason"], components, stages,
             )
+        stages["final"] = {
+            "status": "READY",
+            "reason": f"entry score {score:.1f} memenuhi ambang {minimum_score:.1f}",
+        }
         return AdaptiveEntryDecision(
             "READY", momentum.signal, score,
-            f"entry score {score:.1f} memenuhi ambang {minimum_score:.1f}",
-            components,
+            stages["final"]["reason"], components, stages,
         )
 
     @staticmethod

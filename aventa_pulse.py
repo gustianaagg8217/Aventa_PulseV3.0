@@ -81,6 +81,8 @@ class Config:
     trailing_start_atr_multiplier: float = 1.2
     trailing_distance_atr_multiplier: float = 0.8
     entry_min_score: float = 70.0
+    entry_min_momentum_confidence: float = 55.0
+    max_entry_extension_atr: float = 1.0
     neutral_market_min_adx: float = 25.0  # EMA netral: entry hanya jika ADX >= ini; 0 = off
     entry_min_adx: float = 20.0     # ADX minimum untuk entry apa pun; 0 = off
     blocked_market_conditions: str = "SIDEWAYS,FALSE_BREAKOUT,POTENTIAL_REVERSAL"  # pisah koma; kosong = off
@@ -344,6 +346,8 @@ def _default_state() -> dict:
         "spread_atr_ratio": 0.0, "spread_tp_ratio": 0.0,
         "market_quality_score": 0.0, "entry_score": 0.0,
         "entry_decision": "WAITING", "entry_reason": "-",
+        "entry_action": "WAIT",
+        "entry_stages": {},
         "ticks": 0, "trades_hour": 0, "positions": [],
         "performance": {},
     }
@@ -651,8 +655,12 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
     )
     if (not math.isfinite(settings.entry_min_score)
             or not 0 < settings.entry_min_score <= 100
+            or not math.isfinite(settings.entry_min_momentum_confidence)
+            or not 0 <= settings.entry_min_momentum_confidence <= 100
+            or not math.isfinite(settings.max_entry_extension_atr)
+            or settings.max_entry_extension_atr < 0
             or any(not math.isfinite(weight) or weight <= 0 for weight in weights)):
-        raise ValueError("Ambang entry dan bobot engine harus positif dan valid")
+        raise ValueError("Ambang entry, extension, dan bobot engine harus valid")
     if (not math.isfinite(settings.min_move_points)
             or settings.min_move_points < 0
             or not math.isfinite(settings.min_tick_ratio)
@@ -2121,7 +2129,7 @@ class PulseEngine(threading.Thread):
                 CFG.symbol, CFG.atr_timeframe, CFG.atr_period, tick.time
             )
             market = self.coordinator.analyze_market(
-                market_rates, CFG.atr_period, momentum.signal
+                market_rates, CFG.atr_period, momentum.signal or "NEUTRAL"
             )
             refreshed_info, managed_positions = self._positions_or_reconnect(
                 expected_login, expected_server
@@ -2347,8 +2355,6 @@ class PulseEngine(threading.Thread):
                 blocked.append("batas trades/jam")
             if atr_value is None:
                 blocked.append("ATR tidak tersedia")
-            blocked.extend(risk_snapshot.blocking_reasons)
-
             weights = {
                 "momentum": CFG.entry_weight_momentum,
                 "trend": CFG.entry_weight_trend,
@@ -2358,6 +2364,8 @@ class PulseEngine(threading.Thread):
             }
             entry_score = 0.0
             entry_components = {}
+            entry_stages = {}
+            entry_action = "WAIT"
             if basket_triggered:
                 entry_status = (
                     "DIBLOKIR: basket profit tertutup"
@@ -2367,30 +2375,62 @@ class PulseEngine(threading.Thread):
                 coordinator_status = "BLOCKED"
                 coordinator_reason = entry_status.removeprefix("DIBLOKIR: ")
                 entry_decision = "BLOCKED"
+                entry_action = "REJECT"
                 entry_reason = coordinator_reason
+                entry_stages = {
+                    "execution_validation": {
+                        "status": "BLOCKED", "reason": coordinator_reason
+                    },
+                    "final": {"status": "REJECT", "reason": coordinator_reason},
+                }
             elif guard is not None:
                 entry_status = "DIBLOKIR: status transaksi belum diverifikasi"
                 coordinator_status = "BLOCKED"
                 coordinator_reason = guard["reason"]
                 entry_decision = "BLOCKED"
+                entry_action = "REJECT"
                 entry_reason = guard["reason"]
+                entry_stages = {
+                    "execution_validation": {
+                        "status": "BLOCKED", "reason": guard["reason"]
+                    },
+                    "final": {"status": "REJECT", "reason": guard["reason"]},
+                }
             elif halted:
                 entry_status = "DIBLOKIR: " + halt_reason
                 coordinator_status = "BLOCKED"
                 coordinator_reason = halt_reason
                 entry_decision = "BLOCKED"
+                entry_action = "REJECT"
                 entry_reason = coordinator_reason
+                entry_stages = {
+                    "risk_validation": {
+                        "status": "VETO", "reason": halt_reason
+                    },
+                    "final": {"status": "REJECT", "reason": halt_reason},
+                }
             else:
                 decision = self.coordinator.plan_entry(
                     momentum, market, blocked, CFG.entry_min_score, weights,
                     CFG.neutral_market_min_adx,
+                    current_price=(
+                        tick.ask if side == "BUY" else
+                        tick.bid if side == "SELL" else None
+                    ),
+                    max_extension_atr=CFG.max_entry_extension_atr,
+                    minimum_momentum_confidence=(
+                        CFG.entry_min_momentum_confidence
+                    ),
+                    risk_blocking_reasons=risk_snapshot.blocking_reasons,
                 )
                 coordinator_status = decision.status
                 coordinator_reason = decision.reason
                 entry_decision = decision.status
+                entry_action = decision.action
                 entry_reason = decision.reason
                 entry_score = decision.score
                 entry_components = decision.components
+                entry_stages = decision.stages
                 if decision.status == "BLOCKED":
                     last_entry_signal = None
                     entry_status = f"DIBLOKIR: {decision.reason}"
@@ -2413,10 +2453,15 @@ class PulseEngine(threading.Thread):
                         )
                     last_entry_signal = signal_key
                     entry_atr = atr_value
+                    order_risk_state = {"status": "WAITING", "reason": ""}
 
                     def validate_order_risk(request):
                         margin_calculator = getattr(mt5, "order_calc_margin", None)
                         if not callable(margin_calculator):
+                            order_risk_state.update(
+                                status="VETO",
+                                reason="estimasi margin MT5 tidak tersedia",
+                            )
                             log.error(
                                 "order_calc_margin tidak tersedia; order diblokir"
                             )
@@ -2426,6 +2471,10 @@ class PulseEngine(threading.Thread):
                             if (not _account_mode_allowed(account)
                                     or account.login != expected_login
                                     or account.server != expected_server):
+                                order_risk_state.update(
+                                    status="VETO",
+                                    reason="identitas/mode akun berubah",
+                                )
                                 log.error(
                                     "Akun berubah/tidak diizinkan saat validasi; "
                                     "order diblokir"
@@ -2440,10 +2489,17 @@ class PulseEngine(threading.Thread):
                             )
                         except (TypeError, ValueError, ArithmeticError,
                                 RuntimeError) as exc:
+                            order_risk_state.update(
+                                status="VETO",
+                                reason=f"validasi margin gagal: {exc}",
+                            )
                             log.error("Validasi margin MT5 gagal; order diblokir: %s",
                                       exc)
                             return False
                         if not risk_decision.allowed:
+                            order_risk_state.update(
+                                status="VETO", reason=risk_decision.reason
+                            )
                             log.warning("Order diblokir Risk Management: %s "
                                         "(margin usage proyeksi %.2f%%, "
                                         "margin level %.2f%%)",
@@ -2451,6 +2507,9 @@ class PulseEngine(threading.Thread):
                                         risk_decision.projected_margin_usage_pct,
                                         risk_decision.projected_margin_level_pct)
                             return False
+                        order_risk_state.update(
+                            status="PASS", reason=risk_decision.reason
+                        )
                         return True
 
                     def register_opened(result, opened_side, opened_atr,
@@ -2483,8 +2542,37 @@ class PulseEngine(threading.Thread):
                         )
                         last_risk_persist = time.monotonic()
                         entry_status = f"ORDER {decision.direction} berhasil"
+                        entry_stages["risk_validation"] = {
+                            "status": "PASS",
+                            "reason": "risiko portfolio dan margin order disetujui",
+                        }
+                        entry_stages["final"] = {
+                            "status": "READY", "reason": entry_status
+                        }
                     else:
-                        entry_status = f"ORDER {decision.direction} gagal"
+                        if order_risk_state["status"] == "VETO":
+                            entry_decision = "BLOCKED"
+                            entry_action = "REJECT"
+                            coordinator_status = "BLOCKED"
+                            coordinator_reason = order_risk_state["reason"]
+                            entry_reason = order_risk_state["reason"]
+                            entry_status = f"DIBLOKIR RISK: {entry_reason}"
+                            entry_stages["risk_validation"] = {
+                                "status": "VETO", "reason": entry_reason
+                            }
+                            entry_stages["final"] = {
+                                "status": "REJECT", "reason": entry_reason
+                            }
+                        else:
+                            entry_action = "REJECT"
+                            entry_status = f"ORDER {decision.direction} gagal"
+                            entry_stages["execution_validation"] = {
+                                "status": "ERROR",
+                                "reason": "order gagal; periksa log eksekusi",
+                            }
+                            entry_stages["final"] = {
+                                "status": "REJECT", "reason": entry_status
+                            }
                 else:
                     last_entry_signal = None
                     entry_status = "menunggu sinyal"
@@ -2497,7 +2585,16 @@ class PulseEngine(threading.Thread):
                     coordinator_status = "BLOCKED"
                     coordinator_reason = guard["reason"]
                     entry_decision = "BLOCKED"
+                    entry_action = "REJECT"
                     entry_reason = guard["reason"]
+                    entry_stages = {
+                        "execution_validation": {
+                            "status": "BLOCKED", "reason": guard["reason"]
+                        },
+                        "final": {
+                            "status": "REJECT", "reason": guard["reason"]
+                        },
+                    }
                 engine_status = {
                     "momentum": "AKTIF",
                     "market": "AKTIF" if market.available else "DATA KURANG",
@@ -2551,8 +2648,10 @@ class PulseEngine(threading.Thread):
                     ),
                     market_quality_score=market.market_quality_score,
                     entry_score=entry_score, entry_decision=entry_decision,
+                    entry_action=entry_action,
                     entry_reason=entry_reason,
                     entry_components=entry_components,
+                    entry_stages=entry_stages,
                     entry_status=entry_status, ticks=self.coordinator.tick_activity,
                     trades_hour=len(trade_times),
                     positions=self._rows(

@@ -66,10 +66,16 @@ class MasterEngineCoordinator:
     def plan_entry(self, momentum: MomentumResult, market: MarketResult,
                    blocking_reasons: List[str], minimum_score: float,
                    weights: Dict[str, float],
-                   neutral_min_adx: float = 0.0) -> AdaptiveEntryDecision:
+                   neutral_min_adx: float = 0.0,
+                   current_price: Optional[float] = None,
+                   max_extension_atr: float = 0.0,
+                   minimum_momentum_confidence: float = 0.0,
+                   risk_blocking_reasons: Optional[List[str]] = None
+                   ) -> AdaptiveEntryDecision:
         return self.adaptive_entry_engine.evaluate(
             momentum, market, blocking_reasons, minimum_score, weights,
-            neutral_min_adx,
+            neutral_min_adx, current_price, max_extension_atr,
+            minimum_momentum_confidence, risk_blocking_reasons,
         )
 
     def execute_entry(self, decision: AdaptiveEntryDecision,

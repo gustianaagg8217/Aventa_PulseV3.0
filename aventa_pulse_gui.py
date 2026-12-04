@@ -77,6 +77,8 @@ SETTINGS = [
     ]),
     ("Adaptive Entry", [
         ("entry_min_score", "Skor entry minimum (0–100)", "float"),
+        ("entry_min_momentum_confidence", "Confidence momentum minimum (0–100)", "float"),
+        ("max_entry_extension_atr", "Jarak maksimum dari EMA cepat (x ATR, 0=off)", "float"),
         ("neutral_market_min_adx", "ADX min. saat EMA netral (0=off)", "float"),
         ("entry_min_adx", "ADX minimum entry (0=off)", "float"),
         ("blocked_market_conditions", "Kondisi pasar diblokir (pisah koma)", "str"),
@@ -1008,6 +1010,12 @@ class App(ctk.CTk):
         if (not math.isfinite(vals["entry_min_score"])
                 or not 0 < vals["entry_min_score"] <= 100):
             raise ValueError("Skor entry minimum harus di antara 0 dan 100")
+        if (not math.isfinite(vals["entry_min_momentum_confidence"])
+                or not 0 <= vals["entry_min_momentum_confidence"] <= 100):
+            raise ValueError("Confidence momentum minimum harus di antara 0 dan 100")
+        if (not math.isfinite(vals["max_entry_extension_atr"])
+                or vals["max_entry_extension_atr"] < 0):
+            raise ValueError("Jarak entry maksimum harus >= 0 ATR")
         entry_weights = (
             "entry_weight_momentum", "entry_weight_trend",
             "entry_weight_structure", "entry_weight_volatility",
@@ -1453,6 +1461,15 @@ class App(ctk.CTk):
             profit_factor = float(profit_factor)
         risk_reasons = ", ".join(state.get("risk_reasons", []))
         risk_reason_detail = f" · {risk_reasons}" if risk_reasons else ""
+        entry_stages = state.get("entry_stages") or {}
+        passed_stages = sum(
+            stage.get("status") in ("PASS", "READY")
+            for stage in entry_stages.values()
+        )
+        entry_pipeline = (
+            f" · alur {passed_stages}/{len(entry_stages)}"
+            if entry_stages else ""
+        )
 
         details = {
             "momentum": (
@@ -1468,9 +1485,9 @@ class App(ctk.CTk):
                 f"false breakout {float(state.get('false_breakout_confidence', 0.0)):.0f}%"
             ),
             "entry": (
-                f"{state.get('entry_decision', 'WAITING')} · "
+                f"{state.get('entry_action', 'WAIT')} · "
                 f"score {float(state.get('entry_score', 0.0)):.1f} · "
-                f"{state.get('entry_reason', '-')}"
+                f"{state.get('entry_reason', '-')}{entry_pipeline}"
             ),
             "exit": (
                 f"{len(positions)} posisi · BE aktif {be_active} · "

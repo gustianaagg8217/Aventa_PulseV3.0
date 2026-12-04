@@ -33,6 +33,8 @@ class MarketResult:
     reason: str = "data market belum valid"
     false_breakout_confidence: float = 0.0
     false_breakout_reason: str = "UNKNOWN"
+    fast_ema_value: float = 0.0
+    last_close: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -197,6 +199,8 @@ class MarketIntelligenceEngine:
             reason=reason,
             false_breakout_confidence=false_confidence,
             false_breakout_reason=false_reason,
+            fast_ema_value=fast_ema,
+            last_close=last_close,
         )
 
     def _market_structure(self, bars):

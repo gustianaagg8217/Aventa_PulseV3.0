@@ -179,8 +179,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 ## Revisi 1 — Audit PHASE 0
 
-> Status: audit selesai. Belum ada perubahan PHASE 1 atau implementasi kode.
-> Menunggu persetujuan sebelum melanjutkan pengembangan.
+> Status: audit PHASE 0 selesai. PHASE 1 dan PHASE 2 sudah diterapkan secara bertahap.
 
 ### Struktur aktual
 
@@ -254,7 +253,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 ## Revisi 1 — PHASE 1 selesai
 
-> Status: Market Intelligence Phase 1 diterapkan. News Intelligence dan PHASE 2 belum dikerjakan.
+> Status: Market Intelligence diterapkan. News Intelligence masih belum tersedia.
 
 ### Perubahan yang diterapkan
 
@@ -294,3 +293,53 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 - Economic News Intelligence belum tersedia.
 - Spread history baru dimulai saat engine berjalan; fase awal memakai perilaku aman sampai rata-rata terbentuk.
 - False breakout belum memakai candle lanjutan dan multi-timeframe secara penuh.
+
+## Revisi 1 — PHASE 2 selesai
+
+> Status: Smart Entry Confirmation diterapkan pada jalur keputusan entry yang sama.
+> PHASE 3 belum dimulai.
+
+### Perubahan yang diterapkan
+
+- `engines/adaptive_entry_engine.py`
+  - Menyusun hasil evaluasi menjadi tahapan sinyal awal, validasi pasar, trend, momentum, struktur, eksekusi, risiko, dan keputusan final.
+  - Menambahkan aksi publik `BUY`, `SELL`, `WAIT`, atau `REJECT` tanpa mengubah status lama `READY`, `WAITING`, dan `BLOCKED`.
+  - Memvalidasi confidence momentum dan menolak momentum di bawah ambang konfigurasi.
+  - Menolak entry yang sudah terlalu jauh dari EMA cepat berdasarkan ATR; data harga/EMA/ATR yang diperlukan harus valid.
+  - Menyertakan status dan alasan untuk tiap tahapan yang dievaluasi.
+- `engines/master_coordinator.py`
+  - Meneruskan konteks harga, batas extension, confidence minimum, dan veto risiko ke Adaptive Entry.
+  - Tetap menjadi satu-satunya jalur dispatch entry; hanya keputusan `READY` dengan arah BUY/SELL yang dapat diteruskan.
+- `engines/market_intelligence_engine.py`
+  - Menyediakan EMA cepat dan harga candle terakhir untuk validasi kelayakan harga entry.
+- `aventa_pulse.py`
+  - Meneruskan harga tick dan veto risiko portfolio ke Central Decision Engine.
+  - Mempertahankan validasi margin spesifik-order di Risk Management sebelum order dikirim ke MT5; veto aktual ditampilkan sebagai REJECT.
+  - Menerbitkan tahapan dan aksi entry ke GUI state.
+- `aventa_pulse_gui.py`
+  - Menampilkan aksi BUY/SELL/WAIT/REJECT dan ringkasan progres tahapan.
+  - Menambahkan pengaturan confidence momentum minimum dan jarak maksimum dari EMA.
+- `tests/test_market_entry_engines.py` dan `tests/test_tick_momentum_engine.py`
+  - Menguji alur tahapan, veto risiko, momentum lemah, entry terlambat, dan dispatch yang diblokir.
+
+### Parameter baru
+
+- `entry_min_momentum_confidence`: confidence minimum momentum; default `55.0`, rentang `0–100`.
+- `max_entry_extension_atr`: jarak maksimum harga entry dari EMA cepat dalam ATR; default `1.0`, nilai `0` menonaktifkan filter.
+- Keduanya memiliki default agar konfigurasi JSON lama tetap dapat dimuat dan validasi tersedia di engine serta GUI.
+- Bobot entry yang lama dipertahankan. Pemeriksaan margin spesifik order tetap wajib dilakukan sebelum order MT5 dikirim.
+
+### Hasil pengujian PHASE 2
+
+- Syntax compile berhasil.
+- Tes entry, momentum, dan backtest: **26 tes lulus**.
+- Pylance memverifikasi seluruh 12 pemanggil Adaptive Entry dan 4 pemanggil coordinator yang terdeteksi kompatibel dengan signature baru.
+- Tes gabungan tambahan mencakup 44 tes, tetapi 8 gagal karena API yang dirujuk tes baseline tidak tersedia pada source saat ini (`PositionRisk`, `realized_daily_loss_since`, dan `PositionATRRegistry.bind_account`). Tes tersebut berada di area risiko/analytics/exit yang tidak diubah pada PHASE 2.
+- Tidak ada tes yang mengirim order ke broker; validasi entry/risiko dijalankan melalui simulasi/unit test.
+
+### Risiko tersisa
+
+- Confidence dan extension merupakan heuristik, belum dibuktikan meningkatkan profit atau mengurangi drawdown.
+- Validasi harga extension memakai EMA cepat dari candle terbaru dan harga tick; belum mencakup candle confirmation atau multi-timeframe.
+- Validasi margin order tetap merupakan veto terpisah pada tahap pengiriman, karena ukuran volume dan harga order final baru tersedia saat itu.
+- Integrasi berita ekonomi, partial close, dan perubahan exit belum dikerjakan.

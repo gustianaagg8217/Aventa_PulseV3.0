@@ -64,8 +64,19 @@ class TickMomentumEngineTests(unittest.TestCase):
             buy, market, ["spread tinggi"], 70.0, weights
         )
         self.assertEqual(blocked.status, "BLOCKED")
+        risk_veto = coordinator.plan_entry(
+            buy, market, [], 70.0, weights,
+            risk_blocking_reasons=["batas rugi harian"],
+        )
+        self.assertEqual(risk_veto.action, "REJECT")
+        self.assertEqual(
+            risk_veto.stages["risk_validation"]["status"], "VETO"
+        )
         self.assertIsNone(coordinator.execute_entry(
             blocked, lambda side: calls.append(side) or True
+        ))
+        self.assertIsNone(coordinator.execute_entry(
+            risk_veto, lambda side: calls.append(side) or True
         ))
 
         ready = coordinator.plan_entry(buy, market, [], 70.0, weights)
