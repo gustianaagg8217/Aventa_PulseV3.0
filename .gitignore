@@ -1,0 +1,37 @@
+# Aventa Pulse V3: salinan mandiri; jalur pengembangan V2 dialihkan menjadi V3.
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build and test artifacts
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Archives
+*.zip
+*.rar
+*.diff
+*.exe
+prompt critical bug fix.txt
+Prompt Pengembangan v2.txt
+aventa_pulse.txt
+*.txt
+
+# Local application state
+aventa_pulse_config.json
+aventa_pulse_positions.json
+aventa_pulse_execution_guard.json
+aventa_pulse_analytics.sqlite3
+aventa_pulse.log

@@ -1,0 +1,235 @@
+import json
+import logging
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional
+
+
+log = logging.getLogger("hft")
+
+
+@dataclass(frozen=True)
+class ExitDecision:
+    close_reason: Optional[str]
+    new_sl: Optional[float]
+    break_even_active: bool
+    trailing_active: bool
+
+
+class PositionATRRegistry:
+    def __init__(self, path: Path):
+        self.path = path
+        self._position_atr: Dict[int, float] = {}
+        self._pending: List[dict] = []
+        self._load()
+
+    def register_open(self, result, side: str, atr: float, price: float,
+                      time_msc: int) -> None:
+        order_id = int(getattr(result, "order", 0) or 0)
+        if (side not in ("BUY", "SELL") or not math.isfinite(atr) or atr <= 0
+                or not math.isfinite(price) or price <= 0):
+            raise ValueError("Konteks posisi baru tidak valid")
+        self._pending.append({
+            "order_id": order_id,
+            "side": side,
+            "atr": atr,
+            "price": price,
+            "time_msc": int(time_msc),
+        })
+        self._save()
+
+    def synchronize(self, positions, protected_tickets: set,
+                    current_atr: Optional[float], tolerance: float,
+                    now_msc: int, side_of) -> Dict[int, Optional[float]]:
+        active_tickets = {int(position.ticket) for position in positions}
+        changed = False
+        for position in positions:
+            ticket = int(position.ticket)
+            if ticket in self._position_atr:
+                continue
+            side = side_of(position)
+            order_ids = {
+                ticket,
+                int(getattr(position, "identifier", 0) or 0),
+            }
+            matches = []
+            for index, pending in enumerate(self._pending):
+                time_delta = abs(int(position.time_msc) - pending["time_msc"])
+                id_match = pending["order_id"] > 0 and pending["order_id"] in order_ids
+                price_match = (
+                    pending["side"] == side
+                    and abs(float(position.price_open) - pending["price"]) <= tolerance
+                    and time_delta <= 120_000
+                )
+                if id_match or price_match:
+                    matches.append((time_delta, index))
+            if matches:
+                _, index = min(matches)
+                pending = self._pending.pop(index)
+                self._position_atr[ticket] = pending["atr"]
+                changed = True
+            elif (ticket not in protected_tickets and current_atr is not None
+                  and math.isfinite(current_atr) and current_atr > 0):
+                self._position_atr[ticket] = current_atr
+                log.warning(
+                    "ATR awal posisi #%s tidak ditemukan; memakai ATR saat ini",
+                    ticket,
+                )
+                changed = True
+
+        stale = set(self._position_atr) - active_tickets
+        if stale:
+            for ticket in stale:
+                del self._position_atr[ticket]
+            changed = True
+
+        retained = []
+        for pending in self._pending:
+            if now_msc - pending["time_msc"] > 120_000:
+                log.warning(
+                    "Konteks ATR order #%s kedaluwarsa sebelum posisi terdeteksi",
+                    pending["order_id"],
+                )
+                changed = True
+            else:
+                retained.append(pending)
+        self._pending = retained
+
+        if changed:
+            self._save()
+        return {
+            ticket: self._position_atr.get(ticket)
+            for ticket in active_tickets
+        }
+
+    def _load(self) -> None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, json.JSONDecodeError) as exc:
+            log.warning("Gagal membaca konteks posisi ATR: %s", exc)
+            return
+        try:
+            contexts = data.get("positions", {})
+            pending = data.get("pending", [])
+            if not isinstance(contexts, dict) or not isinstance(pending, list):
+                raise ValueError("format konteks posisi tidak valid")
+            for ticket, atr in contexts.items():
+                value = float(atr)
+                if value > 0 and math.isfinite(value):
+                    self._position_atr[int(ticket)] = value
+            for event in pending:
+                if not isinstance(event, dict):
+                    log.warning("Konteks pending posisi ATR tidak valid; diabaikan")
+                    continue
+                try:
+                    normalized = {
+                        "order_id": int(event.get("order_id", 0) or 0),
+                        "side": str(event["side"]),
+                        "atr": float(event["atr"]),
+                        "price": float(event["price"]),
+                        "time_msc": int(event["time_msc"]),
+                    }
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    log.warning("Konteks pending posisi ATR tidak valid; diabaikan")
+                    continue
+                if (normalized["side"] in ("BUY", "SELL")
+                        and math.isfinite(normalized["atr"])
+                        and normalized["atr"] > 0
+                        and math.isfinite(normalized["price"])
+                        and normalized["price"] > 0):
+                    self._pending.append(normalized)
+                else:
+                    log.warning("Konteks pending posisi ATR tidak valid; diabaikan")
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            self._position_atr.clear()
+            self._pending.clear()
+            log.warning("Konteks posisi ATR diabaikan: %s", exc)
+
+    def _save(self) -> None:
+        try:
+            self.path.write_text(json.dumps({
+                "positions": self._position_atr,
+                "pending": self._pending,
+            }, indent=2), encoding="utf-8")
+        except OSError as exc:
+            log.error("Gagal menyimpan konteks posisi ATR: %s", exc)
+
+
+class IntelligentExitEngine:
+    def evaluate(self, position, is_buy: bool, current_price: float,
+                 atr_value: Optional[float], info, tick, settings,
+                 momentum_signal: Optional[str], reversal_warning: bool,
+                 market_direction: str) -> ExitDecision:
+        age_seconds = (tick.time_msc - position.time_msc) / 1000.0
+        if age_seconds >= settings.max_hold_sec:
+            return ExitDecision("time", None, False, False)
+
+        position_direction = "BUY" if is_buy else "SELL"
+        if (settings.exit_on_opposite_signal
+                and momentum_signal in ("BUY", "SELL")
+                and momentum_signal != position_direction):
+            return ExitDecision("opposite-signal", None, False, False)
+        if (settings.exit_on_reversal_warning and reversal_warning
+                and market_direction == position_direction):
+            return ExitDecision("market-reversal", None, False, False)
+
+        if (atr_value is None or not math.isfinite(atr_value) or atr_value <= 0
+                or not math.isfinite(info.point) or info.point <= 0):
+            return ExitDecision(None, None, False, False)
+
+        profit_distance = (
+            current_price - position.price_open if is_buy
+            else position.price_open - current_price
+        )
+        break_even_active = (
+            profit_distance >= atr_value * settings.be_atr_multiplier
+        )
+        trailing_active = (
+            profit_distance >= atr_value * settings.trailing_start_atr_multiplier
+        )
+        new_sl = None
+
+        if break_even_active:
+            candidate = (
+                position.price_open + settings.be_offset_points * info.point
+                if is_buy else
+                position.price_open - settings.be_offset_points * info.point
+            )
+            # toleransi 1/2 tick: tanpa ini selisih desimal float (mis. 59307.86
+            # vs 59307.860000000004) dianggap 'perbaikan' di setiap tick
+            tolerance = max(
+                float(getattr(info, "trade_tick_size", 0.0) or 0.0), info.point
+            ) / 2.0
+            if ((position.sl == 0) or
+                    (is_buy and candidate > position.sl + tolerance) or
+                    (not is_buy and candidate < position.sl - tolerance)):
+                new_sl = candidate
+
+        if trailing_active:
+            trailing_distance = atr_value * settings.trailing_distance_atr_multiplier
+            candidate = (
+                current_price - trailing_distance if is_buy
+                else current_price + trailing_distance
+            )
+            step = settings.trail_step_points * info.point
+            better = (
+                position.sl == 0
+                or (is_buy and candidate > position.sl + step)
+                or (not is_buy and candidate < position.sl - step)
+            )
+            if better and (
+                    new_sl is None
+                    or (is_buy and candidate > new_sl)
+                    or (not is_buy and candidate < new_sl)):
+                new_sl = candidate
+
+        if new_sl is not None:
+            if (is_buy and new_sl < position.price_open) or (
+                    not is_buy and new_sl > position.price_open):
+                new_sl = None
+        return ExitDecision(
+            None, new_sl, break_even_active, trailing_active
+        )

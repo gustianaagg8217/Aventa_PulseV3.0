@@ -1,0 +1,80 @@
+from typing import Callable, Dict, List, Optional
+
+from engines.adaptive_entry_engine import AdaptiveEntryDecision, AdaptiveEntryEngine
+from engines.intelligent_exit_engine import ExitDecision, IntelligentExitEngine
+from engines.market_intelligence_engine import MarketIntelligenceEngine, MarketResult
+from engines.performance_analytics_engine import PerformanceAnalyticsEngine
+from engines.risk_management_engine import (
+    OrderRiskDecision,
+    RiskManagementEngine,
+    RiskSnapshot,
+)
+from engines.tick_momentum_engine import MomentumResult, TickMomentumEngine
+
+
+class MasterEngineCoordinator:
+    """Coordinates signal approval and delegates the sole entry dispatch."""
+
+    def __init__(self):
+        self.momentum_engine = None
+        self.market_engine = MarketIntelligenceEngine()
+        self.adaptive_entry_engine = AdaptiveEntryEngine()
+        self.intelligent_exit_engine = IntelligentExitEngine()
+        self.risk_management_engine = RiskManagementEngine()
+        self.performance_analytics_engine = PerformanceAnalyticsEngine()
+
+    def set_momentum_engine(self, engine: TickMomentumEngine) -> None:
+        self.momentum_engine = engine
+
+    def push_tick(self, tick) -> None:
+        if self.momentum_engine is None:
+            raise RuntimeError("Tick Momentum Engine belum diinisialisasi")
+        self.momentum_engine.push(tick)
+
+    def evaluate_momentum(self, point: float, min_move_points: float,
+                          min_tick_ratio: float) -> MomentumResult:
+        if self.momentum_engine is None:
+            raise RuntimeError("Tick Momentum Engine belum diinisialisasi")
+        return self.momentum_engine.evaluate(
+            point, min_move_points, min_tick_ratio
+        )
+
+    def analyze_market(self, rates, atr_period: int,
+                       momentum_signal: str = "NEUTRAL") -> MarketResult:
+        return self.market_engine.analyze(
+            rates, atr_period, momentum_signal
+        )
+
+    def analyze_spread(self, *args, **kwargs):
+        return self.market_engine.analyze_spread(*args, **kwargs)
+
+    def evaluate_exit(self, *args, **kwargs) -> ExitDecision:
+        return self.intelligent_exit_engine.evaluate(*args, **kwargs)
+
+    def evaluate_risk(self, *args, **kwargs) -> RiskSnapshot:
+        return self.risk_management_engine.evaluate_portfolio(*args, **kwargs)
+
+    def validate_order_risk(self, *args, **kwargs) -> OrderRiskDecision:
+        return self.risk_management_engine.validate_order(*args, **kwargs)
+
+    @property
+    def tick_activity(self) -> int:
+        if self.momentum_engine is None:
+            raise RuntimeError("Tick Momentum Engine belum diinisialisasi")
+        return len(self.momentum_engine.mid)
+
+    def plan_entry(self, momentum: MomentumResult, market: MarketResult,
+                   blocking_reasons: List[str], minimum_score: float,
+                   weights: Dict[str, float],
+                   neutral_min_adx: float = 0.0) -> AdaptiveEntryDecision:
+        return self.adaptive_entry_engine.evaluate(
+            momentum, market, blocking_reasons, minimum_score, weights,
+            neutral_min_adx,
+        )
+
+    def execute_entry(self, decision: AdaptiveEntryDecision,
+                      order_executor: Callable[[str], bool]) -> Optional[bool]:
+        if (decision.status != "READY"
+                or decision.direction not in ("BUY", "SELL")):
+            return None
+        return order_executor(decision.direction)

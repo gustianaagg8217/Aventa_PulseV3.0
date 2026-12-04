@@ -251,3 +251,46 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 6. **PHASE 6 — Performance Intelligence**: analisis penuh, grouping, laporan CSV/JSON, dan rekomendasi manual.
 7. **PHASE 7 — GUI**: status delapan engine, KPI ringkas, konfigurasi baru, dan reason log.
 8. **PHASE 8 — Final Validation**: regresi 87+ tes, mock MT5, integrasi, dan pengujian demo.
+
+## Revisi 1 — PHASE 1 selesai
+
+> Status: Market Intelligence Phase 1 diterapkan. News Intelligence dan PHASE 2 belum dikerjakan.
+
+### Perubahan yang diterapkan
+
+- `engines/market_intelligence_engine.py`
+  - Menambah regime `STRONG_TREND_UP`, `STRONG_TREND_DOWN`, `WEAK_TREND`, `SIDEWAYS`, `HIGH_VOLATILITY`, `LOW_VOLATILITY`, `POTENTIAL_REVERSAL`, dan `UNKNOWN`.
+  - Menambah market confidence, alasan klasifikasi, hysteresis beberapa periode, dan indikator status data.
+  - Menambah deteksi confidence false breakout serta alasan bullish/bearish false breakout.
+  - Menambah spread intelligence: spread rata-rata, batas dinamis, absolute maximum, anomaly, spike, rasio spread/ATR, dan rasio spread/TP.
+- `engines/master_coordinator.py`
+  - Menjadikan regime dan spread hasil market engine tersedia melalui satu central coordinator.
+- `aventa_pulse.py`
+  - Mengirim sinyal momentum ke false-breakout confidence.
+  - Menggunakan spread engine sebagai pintu entry baru dan menerbitkan detail spread/regime ke shared GUI state.
+  - Menambah parameter konfigurasi spread dinamis.
+- `aventa_pulse_gui.py`
+  - Menampilkan regime, confidence, spread status, dan confidence false breakout pada kartu Market Intelligence.
+- `tests/test_market_entry_engines.py`
+  - Menambah pengujian regime hysteresis, spread block/spike, dan confidence false breakout.
+
+### Parameter baru
+
+- `spread_average_multiplier`: batas dinamis dibanding spread rata-rata; default aman `1.50`.
+- `spread_anomaly_ratio`: ambang deteksi spread anomaly dibanding rata-rata; default `2.00`.
+- Kedua parameter harus bernilai lebih dari `1`.
+- `max_spread_points` tetap menjadi batas absolut dan tidak dilonggarkan otomatis.
+- `max_spread_tp_ratio` tetap aktif sebagai pembatas rasio spread terhadap jarak TP.
+
+### Hasil pengujian PHASE 1
+
+- Syntax/import compile berhasil.
+- Tes market dan tick momentum: **13 tes lulus**.
+- Tes MT5/eksekusi yang dijalankan bersamaan terblokir oleh konstanta baseline proyek yang belum tersedia di source saat ini (`ENTRY_ORDER_LATENCIES`, `CLOSE_ORDER_LATENCIES`, dan `hybrid_sl_atr_multiplier`). Kegagalan ini terdeteksi pada setup tes, bukan pada perubahan market intelligence.
+- Tidak ada perubahan otomatis terhadap parameter trading atau konfigurasi pengguna.
+
+### Risiko tersisa
+
+- Economic News Intelligence belum tersedia.
+- Spread history baru dimulai saat engine berjalan; fase awal memakai perilaku aman sampai rata-rata terbentuk.
+- False breakout belum memakai candle lanjutan dan multi-timeframe secara penuh.
