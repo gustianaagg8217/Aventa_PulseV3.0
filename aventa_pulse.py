@@ -35,6 +35,7 @@ from engines.intelligent_exit_engine import (
     IntelligentExitEngine,
     PositionATRRegistry,
 )
+from engines.risk_management_engine import StopRisk
 from engines.tick_momentum_engine import TickMomentumEngine
 
 APP_DIR = Path(__file__).resolve().parent
@@ -134,6 +135,9 @@ class Config:
     max_trades_per_day: int = 100
     max_margin_usage_pct: float = 50.0
     min_margin_level_pct: float = 200.0
+    max_portfolio_risk_pct: float = 0.0  # 0 = nonaktif; risiko total sampai SL
+    consecutive_loss_limit: int = 0      # 0 = nonaktif
+    consecutive_loss_cooldown_sec: float = 300.0
     close_all_profit: float = 5.0   # profit basket untuk close all; 0 = mati
     session_start_hour: int = 7     # jam server broker
     session_end_hour: int = 20
@@ -487,8 +491,11 @@ def calc_lot(info, sl_dist_price: float, entry_price=None, sl_price=None,
     account = mt5.account_info()
     if account is None or not math.isfinite(account.equity) or account.equity <= 0:
         raise ValueError("Equity akun tidak tersedia untuk menghitung lot berbasis risiko")
-    if not math.isfinite(CFG.risk_pct) or CFG.risk_pct <= 0:
-        raise ValueError("Persentase risiko harus lebih besar dari nol")
+    if (isinstance(CFG.risk_pct, bool)
+            or not isinstance(CFG.risk_pct, (int, float))
+            or not math.isfinite(CFG.risk_pct)
+            or not 0 < CFG.risk_pct <= 100):
+        raise ValueError("Persentase risiko harus di antara 0 dan 100")
     if (entry_price is None or sl_price is None or order_type is None
             or not math.isfinite(entry_price) or entry_price <= 0
             or not math.isfinite(sl_price) or sl_price <= 0):
@@ -777,8 +784,21 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
             or not math.isfinite(settings.max_margin_usage_pct)
             or not 0 < settings.max_margin_usage_pct <= 100
             or not math.isfinite(settings.min_margin_level_pct)
-            or settings.min_margin_level_pct <= 0):
+            or settings.min_margin_level_pct <= 0
+            or isinstance(settings.max_portfolio_risk_pct, bool)
+            or not isinstance(settings.max_portfolio_risk_pct, (int, float))
+            or not math.isfinite(settings.max_portfolio_risk_pct)
+            or not 0 <= settings.max_portfolio_risk_pct <= 100):
         raise ValueError("Pengaturan perlindungan risiko tidak valid")
+    if (isinstance(settings.consecutive_loss_limit, bool)
+            or not isinstance(settings.consecutive_loss_limit, int)
+            or settings.consecutive_loss_limit < 0
+            or isinstance(settings.consecutive_loss_cooldown_sec, bool)
+            or not isinstance(settings.consecutive_loss_cooldown_sec,
+                              (int, float))
+            or not math.isfinite(settings.consecutive_loss_cooldown_sec)
+            or settings.consecutive_loss_cooldown_sec <= 0):
+        raise ValueError("Pengaturan consecutive loss tidak valid")
     integer_positive = (
         settings.window_ticks, settings.max_positions,
         settings.max_trades_per_hour, settings.max_hold_sec,
@@ -792,8 +812,10 @@ def _validate_engine_settings(settings: Config = CFG) -> None:
             or settings.deviation_points < 0
             or not math.isfinite(settings.fixed_lot)
             or settings.fixed_lot <= 0
+            or isinstance(settings.risk_pct, bool)
+            or not isinstance(settings.risk_pct, (int, float))
             or not math.isfinite(settings.risk_pct)
-            or settings.risk_pct <= 0
+            or not 0 < settings.risk_pct <= 100
             or not math.isfinite(settings.cooldown_sec)
             or settings.cooldown_sec < 0):
         raise ValueError("Ukuran posisi atau batas entry tidak valid")
@@ -1855,6 +1877,9 @@ class PulseEngine(threading.Thread):
         self.position_profile: dict = {}
         self._history_api_warned = False
         self._risk_halt_reset_requested = False
+        self._consecutive_loss_streak = 0
+        self._latest_loss_msc = None
+        self._loss_history_available = False
 
     def run(self) -> None:
         failed = False
@@ -1954,6 +1979,8 @@ class PulseEngine(threading.Thread):
         return None, positions
 
     def _sync_trade_history(self, account, now_msc: int) -> bool:
+        if CFG.consecutive_loss_limit > 0:
+            self._loss_history_available = False
         history_get = getattr(mt5, "history_deals_get", None)
         if not callable(history_get):
             if not self._history_api_warned:
@@ -1993,6 +2020,38 @@ class PulseEngine(threading.Thread):
             account.login, account.server, CFG.magic, CFG.symbol,
             deals, entry_values, close_values,
         )
+        if CFG.consecutive_loss_limit > 0:
+            try:
+                open_position_ids = set()
+                for position in my_positions():
+                    position_id = getattr(position, "identifier", None)
+                    if (isinstance(position_id, bool)
+                            or not isinstance(position_id, int)
+                            or position_id <= 0):
+                        raise ValueError(
+                            "identifier posisi MT5 tidak tersedia atau invalid"
+                        )
+                    open_position_ids.add(position_id)
+                loss_streak, latest_loss_msc = analytics.consecutive_loss_streak(
+                    account.login, account.server, CFG.magic, CFG.symbol,
+                    open_position_ids,
+                )
+            except (MT5DataUnavailable, AttributeError, TypeError, ValueError,
+                    OverflowError) as exc:
+                log.error(
+                    "Consecutive loss belum dapat diverifikasi dari histori "
+                    "dan posisi aktif: %s", exc,
+                )
+                return False
+            previous_streak = self._consecutive_loss_streak
+            self._consecutive_loss_streak = loss_streak
+            self._latest_loss_msc = latest_loss_msc
+            self._loss_history_available = True
+            if loss_streak != previous_streak:
+                log.info(
+                    "[RISK] Loss berturut-turut diperbarui: %d",
+                    loss_streak,
+                )
         analytics.save_history_cursor(
             account.login, account.server, CFG.magic, CFG.symbol, now_msc
         )
@@ -2197,6 +2256,7 @@ class PulseEngine(threading.Thread):
         last_history_sync = 0.0
         last_equity_snapshot = 0.0
         analytics_health = "SIAP"
+        last_consecutive_loss_reason = ""
 
         log.info("Bot berjalan | symbol=%s | tombol Berhenti / Ctrl+C untuk menghentikan",
                  CFG.symbol)
@@ -2223,7 +2283,10 @@ class PulseEngine(threading.Thread):
                     continue
 
             wall_now = time.time()
-            if wall_now - last_history_sync >= 30.0:
+            history_sync_interval = (
+                5.0 if CFG.consecutive_loss_limit > 0 else 30.0
+            )
+            if wall_now - last_history_sync >= history_sync_interval:
                 if self._sync_trade_history(acc, int(wall_now * 1000)):
                     analytics_health = "AKTIF"
                     utc_day_start = (
@@ -2367,6 +2430,31 @@ class PulseEngine(threading.Thread):
                 acc, day_start_equity, high_water_equity, floating_profit,
                 daily_trade_count, CFG,
             )
+            consecutive_loss_decision = (
+                self.coordinator.evaluate_consecutive_losses(
+                    self._consecutive_loss_streak,
+                    self._latest_loss_msc,
+                    int(time.time() * 1000),
+                    self._loss_history_available,
+                    CFG,
+                )
+            )
+            risk_blocking_reasons = list(risk_snapshot.blocking_reasons)
+            if not consecutive_loss_decision.allowed:
+                risk_blocking_reasons.append(
+                    consecutive_loss_decision.reason
+                )
+            if consecutive_loss_decision.reason != last_consecutive_loss_reason:
+                if consecutive_loss_decision.reason:
+                    log.warning(
+                        "[RISK] VETO | %s",
+                        consecutive_loss_decision.reason,
+                    )
+                elif last_consecutive_loss_reason:
+                    log.info("[RISK] Consecutive-loss cooldown selesai")
+                last_consecutive_loss_reason = (
+                    consecutive_loss_decision.reason
+                )
             dd = risk_snapshot.daily_loss
             if self._risk_halt_reset_requested:
                 self._risk_halt_reset_requested = False
@@ -2434,7 +2522,7 @@ class PulseEngine(threading.Thread):
                 margin_level_pct=risk_snapshot.margin_level_pct,
                 trades_day=daily_trade_count,
                 risk_reasons=(
-                    list(risk_snapshot.blocking_reasons)
+                    list(risk_blocking_reasons)
                     + ([halt_reason] if halted and halt_reason
                        and not risk_snapshot.blocking_reasons else [])
                     + ([guard["reason"]] if guard else [])
@@ -2617,7 +2705,7 @@ class PulseEngine(threading.Thread):
                     minimum_momentum_confidence=(
                         CFG.entry_min_momentum_confidence
                     ),
-                    risk_blocking_reasons=risk_snapshot.blocking_reasons,
+                    risk_blocking_reasons=risk_blocking_reasons,
                 )
                 coordinator_status = decision.status
                 coordinator_reason = decision.reason
@@ -2653,6 +2741,7 @@ class PulseEngine(threading.Thread):
 
                     def validate_order_risk(request):
                         margin_calculator = getattr(mt5, "order_calc_margin", None)
+                        profit_calculator = getattr(mt5, "order_calc_profit", None)
                         if not callable(margin_calculator):
                             order_risk_state.update(
                                 status="VETO",
@@ -2676,21 +2765,37 @@ class PulseEngine(threading.Thread):
                                     "order diblokir"
                                 )
                                 return False
+                            open_position_risks = ()
+                            if CFG.max_portfolio_risk_pct > 0:
+                                current_positions = my_positions()
+                                open_position_risks = tuple(
+                                    StopRisk(
+                                        position.symbol, position.type,
+                                        position.volume, position.price_open,
+                                        position.sl,
+                                    )
+                                    for position in current_positions
+                                )
                             risk_decision = self.coordinator.validate_order_risk(
                                 account, request["symbol"], request["type"],
                                 request["volume"], request["price"], CFG,
                                 lambda order_type, symbol, volume, price:
                                     margin_calculator(order_type, symbol,
                                                       volume, price),
+                                open_position_risks=open_position_risks,
+                                stop_loss=request.get("sl"),
+                                profit_calculator=profit_calculator,
                             )
                         except (TypeError, ValueError, ArithmeticError,
                                 RuntimeError) as exc:
                             order_risk_state.update(
                                 status="VETO",
-                                reason=f"validasi margin gagal: {exc}",
+                                reason=f"validasi risiko/margin gagal: {exc}",
                             )
-                            log.error("Validasi margin MT5 gagal; order diblokir: %s",
-                                      exc)
+                            log.error(
+                                "Validasi risiko/margin MT5 gagal; order "
+                                "diblokir: %s", exc,
+                            )
                             return False
                         if not risk_decision.allowed:
                             order_risk_state.update(
@@ -2698,10 +2803,12 @@ class PulseEngine(threading.Thread):
                             )
                             log.warning("Order diblokir Risk Management: %s "
                                         "(margin usage proyeksi %.2f%%, "
-                                        "margin level %.2f%%)",
+                                        "margin level %.2f%%, risiko portofolio "
+                                        "proyeksi %.2f%%)",
                                         risk_decision.reason,
                                         risk_decision.projected_margin_usage_pct,
-                                        risk_decision.projected_margin_level_pct)
+                                        risk_decision.projected_margin_level_pct,
+                                        risk_decision.projected_portfolio_risk_pct)
                             return False
                         order_risk_state.update(
                             status="PASS", reason=risk_decision.reason

@@ -1,6 +1,15 @@
 from dataclasses import dataclass
 import math
-from typing import List
+from typing import Iterable, List, Optional
+
+
+@dataclass(frozen=True)
+class StopRisk:
+    symbol: str
+    order_type: int
+    volume: float
+    entry_price: float
+    stop_loss: float
 
 
 @dataclass(frozen=True)
@@ -23,6 +32,15 @@ class OrderRiskDecision:
     reason: str
     projected_margin_usage_pct: float
     projected_margin_level_pct: float
+    projected_portfolio_risk_pct: float = 0.0
+
+
+@dataclass(frozen=True)
+class ConsecutiveLossDecision:
+    allowed: bool
+    loss_streak: int
+    cooldown_remaining_sec: float
+    reason: str
 
 
 class RiskManagementEngine:
@@ -95,7 +113,10 @@ class RiskManagementEngine:
 
     def validate_order(self, account, symbol: str, order_type: int,
                        volume: float, price: float, settings,
-                       margin_calculator) -> OrderRiskDecision:
+                       margin_calculator,
+                       open_position_risks: Iterable[StopRisk] = (),
+                       stop_loss: Optional[float] = None,
+                       profit_calculator=None) -> OrderRiskDecision:
         equity = getattr(account, "equity", None) if account is not None else None
         free_margin = getattr(account, "margin_free", None) if account is not None else None
         current_margin = getattr(account, "margin", None) if account is not None else None
@@ -128,8 +149,135 @@ class RiskManagementEngine:
                 False, "projected margin level di bawah batas minimum",
                 usage_pct, projected_level,
             )
+        max_portfolio_risk_pct = getattr(
+            settings, "max_portfolio_risk_pct", 0.0
+        )
+        if (isinstance(max_portfolio_risk_pct, bool)
+                or not isinstance(max_portfolio_risk_pct, (int, float))
+                or not math.isfinite(max_portfolio_risk_pct)
+                or not 0 <= max_portfolio_risk_pct <= 100):
+            return OrderRiskDecision(
+                False, "batas risiko portofolio tidak valid",
+                usage_pct, projected_level,
+            )
+        projected_portfolio_risk_pct = 0.0
+        if max_portfolio_risk_pct > 0:
+            if (isinstance(stop_loss, bool)
+                    or not isinstance(stop_loss, (int, float))
+                    or not math.isfinite(stop_loss)
+                    or stop_loss <= 0
+                    or not callable(profit_calculator)):
+                return OrderRiskDecision(
+                    False, "data SL/estimasi risiko portofolio tidak tersedia",
+                    usage_pct, projected_level,
+                )
+            total_risk = 0.0
+            for position in open_position_risks:
+                position_risk = self._stop_risk(
+                    position, profit_calculator, require_loss=False
+                )
+                if position_risk is None:
+                    return OrderRiskDecision(
+                        False,
+                        "risiko posisi terbuka tidak dapat dihitung",
+                        usage_pct, projected_level,
+                    )
+                total_risk += position_risk
+            requested_risk = self._stop_risk(
+                StopRisk(symbol, order_type, volume, price, stop_loss),
+                profit_calculator,
+                require_loss=True,
+            )
+            if requested_risk is None:
+                return OrderRiskDecision(
+                    False, "estimasi risiko order berdasarkan SL tidak valid",
+                    usage_pct, projected_level,
+                )
+            projected_portfolio_risk_pct = (
+                (total_risk + requested_risk) / equity * 100.0
+            )
+            if (not math.isfinite(projected_portfolio_risk_pct)
+                    or projected_portfolio_risk_pct
+                    > max_portfolio_risk_pct):
+                return OrderRiskDecision(
+                    False, "batas risiko portofolio berdasarkan SL terlampaui",
+                    usage_pct, projected_level,
+                    projected_portfolio_risk_pct,
+                )
         return OrderRiskDecision(True, "risiko/margin disetujui",
-                                 usage_pct, projected_level)
+                                 usage_pct, projected_level,
+                                 projected_portfolio_risk_pct)
+
+    @staticmethod
+    def _stop_risk(position: StopRisk, profit_calculator,
+                   require_loss: bool) -> Optional[float]:
+        if not isinstance(position, StopRisk):
+            return None
+        values = (
+            position.volume, position.entry_price, position.stop_loss,
+        )
+        if (not isinstance(position.symbol, str) or not position.symbol
+                or isinstance(position.order_type, bool)
+                or not isinstance(position.order_type, int)
+                or any(isinstance(value, bool)
+                       or not isinstance(value, (int, float))
+                       or not math.isfinite(value) or value <= 0
+                       for value in values)):
+            return None
+        try:
+            result = profit_calculator(
+                position.order_type, position.symbol, position.volume,
+                position.entry_price, position.stop_loss,
+            )
+        except (TypeError, ValueError, ArithmeticError, RuntimeError):
+            return None
+        if (not isinstance(result, (int, float))
+                or isinstance(result, bool) or not math.isfinite(result)
+                or (require_loss and result >= 0)):
+            return None
+        return max(0.0, -float(result))
+
+    def evaluate_consecutive_losses(
+        self, loss_streak: int, latest_loss_msc: Optional[int],
+        now_msc: int, history_available: bool, settings,
+    ) -> ConsecutiveLossDecision:
+        limit = getattr(settings, "consecutive_loss_limit", 0)
+        cooldown_sec = getattr(settings, "consecutive_loss_cooldown_sec", 300.0)
+        if (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0
+                or isinstance(cooldown_sec, bool)
+                or not isinstance(cooldown_sec, (int, float))
+                or not math.isfinite(cooldown_sec) or cooldown_sec <= 0):
+            raise ValueError("Pengaturan consecutive loss tidak valid")
+        if limit == 0:
+            return ConsecutiveLossDecision(True, loss_streak, 0.0, "")
+        if (isinstance(loss_streak, bool)
+                or not isinstance(loss_streak, int) or loss_streak < 0):
+            raise ValueError("Jumlah consecutive loss tidak valid")
+        if not history_available:
+            return ConsecutiveLossDecision(
+                False, loss_streak, 0.0,
+                "histori posisi untuk consecutive loss belum tersedia",
+            )
+        if loss_streak < limit:
+            return ConsecutiveLossDecision(True, loss_streak, 0.0, "")
+        if (latest_loss_msc is None or isinstance(latest_loss_msc, bool)
+                or not isinstance(latest_loss_msc, int)
+                or latest_loss_msc <= 0
+                or isinstance(now_msc, bool) or not isinstance(now_msc, int)
+                or now_msc <= 0):
+            return ConsecutiveLossDecision(
+                False, loss_streak, 0.0,
+                "waktu loss terakhir untuk cooldown tidak valid",
+            )
+        remaining_sec = max(
+            0.0, (latest_loss_msc + cooldown_sec * 1000 - now_msc) / 1000
+        )
+        if remaining_sec > 0:
+            return ConsecutiveLossDecision(
+                False, loss_streak, remaining_sec,
+                f"cooldown setelah {loss_streak} loss berturut-turut",
+            )
+        return ConsecutiveLossDecision(True, loss_streak, 0.0, "")
 
     @staticmethod
     def _reject(reason: str) -> OrderRiskDecision:

@@ -5,6 +5,7 @@ from engines.intelligent_exit_engine import ExitDecision, IntelligentExitEngine
 from engines.market_intelligence_engine import MarketIntelligenceEngine, MarketResult
 from engines.performance_analytics_engine import PerformanceAnalyticsEngine
 from engines.risk_management_engine import (
+    ConsecutiveLossDecision,
     OrderRiskDecision,
     RiskManagementEngine,
     RiskSnapshot,
@@ -56,6 +57,11 @@ class MasterEngineCoordinator:
 
     def validate_order_risk(self, *args, **kwargs) -> OrderRiskDecision:
         return self.risk_management_engine.validate_order(*args, **kwargs)
+
+    def evaluate_consecutive_losses(self, *args, **kwargs) -> ConsecutiveLossDecision:
+        return self.risk_management_engine.evaluate_consecutive_losses(
+            *args, **kwargs
+        )
 
     @property
     def tick_activity(self) -> int:

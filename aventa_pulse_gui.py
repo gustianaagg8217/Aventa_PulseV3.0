@@ -130,6 +130,9 @@ SETTINGS = [
         ("max_trades_per_day", "Maks trade / hari", "int"),
         ("max_margin_usage_pct", "Maks penggunaan margin %", "float"),
         ("min_margin_level_pct", "Margin level minimum %", "float"),
+        ("max_portfolio_risk_pct", "Maks risiko total sampai SL % (0=off)", "float"),
+        ("consecutive_loss_limit", "Loss berturut-turut sebelum cooldown (0=off)", "int"),
+        ("consecutive_loss_cooldown_sec", "Cooldown setelah loss beruntun (dtk)", "float"),
         ("close_all_profit", "Close All Profit/Basket (mata uang akun, 0=off)", "float"),
         ("session_start_hour", "Sesi mulai (jam server)", "int"),
         ("session_end_hour", "Sesi selesai (jam server)", "int"),
@@ -1001,8 +1004,8 @@ class App(ctk.CTk):
             raise ValueError("Gerak minimum harus berupa angka nol atau positif")
         if vals["max_positions"] < 1:
             raise ValueError("Posisi maksimum minimal 1")
-        if vals["risk_pct"] <= 0:
-            raise ValueError("Persentase risiko harus lebih besar dari nol")
+        if not math.isfinite(vals["risk_pct"]) or not 0 < vals["risk_pct"] <= 100:
+            raise ValueError("Persentase risiko harus di antara 0 dan 100")
         if vals["atr_period"] <= 0:
             raise ValueError("ATR period harus > 0")
         if vals["atr_timeframe"] not in ("M1", "M5", "M15"):
@@ -1066,6 +1069,12 @@ class App(ctk.CTk):
                 or not math.isfinite(vals["min_margin_level_pct"])
                 or vals["min_margin_level_pct"] <= 0):
             raise ValueError("Pengaturan margin harus positif dan valid")
+        if (not math.isfinite(vals["max_portfolio_risk_pct"])
+                or not 0 <= vals["max_portfolio_risk_pct"] <= 100
+                or vals["consecutive_loss_limit"] < 0
+                or not math.isfinite(vals["consecutive_loss_cooldown_sec"])
+                or vals["consecutive_loss_cooldown_sec"] <= 0):
+            raise ValueError("Batas exposure atau consecutive loss tidak valid")
         if vals["be_offset_points"] < 0 or vals["trail_step_points"] < 0:
             raise ValueError("Offset break-even dan trailing step tidak boleh negatif")
         if (not math.isfinite(vals["loop_sleep"])

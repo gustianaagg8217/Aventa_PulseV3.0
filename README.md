@@ -179,7 +179,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 
 ## Revisi 1 — Audit PHASE 0
 
-> Status: audit PHASE 0 selesai. PHASE 1, PHASE 2, dan PHASE 3 sudah diterapkan secara bertahap.
+> Status: audit PHASE 0 selesai. PHASE 1 sampai PHASE 4 sudah diterapkan secara bertahap.
 
 ### Struktur aktual
 
@@ -401,3 +401,75 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 - Perubahan faktor exit dan ambang momentum adalah heuristik, belum membuktikan
   peningkatan profit atau penurunan drawdown.
 - Economic News Intelligence masih belum tersedia.
+
+## Revisi 1 — PHASE 4 selesai
+
+> Status: Smart Risk Allocation menggunakan perhitungan lot berbasis risiko
+> yang sudah tersedia, ditambah cooldown consecutive loss dan batas agregat
+> risiko sampai SL. Pengaturan baru nonaktif secara default.
+
+### Perubahan yang diterapkan
+
+- `engines/performance_analytics_engine.py`
+  - Menghitung streak berdasarkan hasil bersih per posisi tertutup dari
+    SQLite, termasuk profit, komisi, swap, dan fee.
+  - Mengabaikan posisi yang masih terbuka agar partial close tidak dihitung
+    sebagai satu transaksi selesai; histori tetap dapat digunakan setelah restart.
+  - Menolak hasil ketika ID posisi deal yang ditutup tidak tersedia.
+- `engines/risk_management_engine.py`
+  - Menambahkan keputusan cooldown berbasis jumlah loss dan waktu loss terakhir.
+  - Menambahkan pemeriksaan total estimasi risiko posisi terbuka dan order baru
+    sampai SL, memakai `order_calc_profit` MT5.
+  - Mempertahankan veto margin existing: estimasi margin, free margin,
+    penggunaan margin, dan margin level.
+- `engines/master_coordinator.py` dan `aventa_pulse.py`
+  - Meneruskan cooldown sebagai veto Risk Engine ke Central Decision Engine;
+    cooldown bersifat sementara dan tidak menjadi halt harian permanen.
+  - Memperbarui histori deal setiap 5 detik saat consecutive-loss protection
+    diaktifkan (30 detik saat nonaktif). Jika histori atau snapshot posisi
+    tidak tersedia, entry diblokir sampai data dapat divalidasi.
+  - Menghitung ulang exposure memakai snapshot posisi terbaru tepat sebelum
+    order dikirim, dan menolak order jika data SL/risk tidak valid.
+  - Mempertahankan sizing lot berbasis `order_calc_profit`, `risk_pct`, dan
+    aturan volume broker; tidak ada martingale atau lot recovery.
+- `aventa_pulse_gui.py`
+  - Menambahkan pengaturan batas risiko portofolio, jumlah loss beruntun, dan
+    durasi cooldown.
+- `tests/test_risk_intelligence_phase4.py`
+  - Menguji batas exposure, veto margin, cooldown aktif/berakhir, histori yang
+    belum tersedia, agregasi partial close, posisi aktif, dan konfigurasi lama.
+
+### Parameter baru
+
+- `max_portfolio_risk_pct`: batas persentase equity untuk estimasi risiko
+  agregat sampai SL; default `0` (nonaktif).
+- `consecutive_loss_limit`: jumlah posisi rugi beruntun sebelum cooldown;
+  default `0` (nonaktif).
+- `consecutive_loss_cooldown_sec`: durasi cooldown; default `300` detik.
+- `risk_pct` pada sizing risiko dibatasi ke rentang `0–100` persen.
+- Default baru menjaga kompatibilitas konfigurasi lama. Setelah cooldown
+  berakhir, entry tetap harus melewati syarat pasar, entry, spread, dan margin
+  yang berlaku.
+
+### Hasil pengujian PHASE 4
+
+- Tes PHASE 4 bersama regresi exit, market, dan momentum: **34 tes lulus**.
+- Tes persistensi analytics yang kompatibel: **5 tes lulus**.
+- Compile Python berhasil; Pylance menyatakan delapan call site `validate_order`
+  kompatibel dan tidak menemukan diagnostik pada modul risk, analytics, atau
+  coordinator.
+- Diagnostik lain yang tersisa di `aventa_pulse.py` adalah atribut MetaTrader5
+  yang tidak tercantum pada stub editor; peringatan `subprocess` di GUI berada
+  pada kode lama, bukan pengaturan PHASE 4.
+- Tidak ada transaksi broker live yang diuji.
+
+### Risiko tersisa
+
+- Riwayat deals MT5 disinkronkan per 5 detik saat protection aktif, sehingga
+  pengenalan loss baru dapat terlambat sampai interval sinkronisasi berikutnya.
+- Batas exposure hanya mencakup posisi Aventa pada simbol yang dikonfigurasi.
+  Estimasi sampai SL tidak mencakup gap, slippage, atau seluruh biaya transaksi.
+- Bila posisi terbuka tidak memiliki SL yang dapat dihitung, exposure cap
+  menolak entry baru; posisi tidak ditutup otomatis oleh pemeriksaan ini.
+- Tidak ada forward test MT5/demo untuk mengevaluasi perilaku broker atau
+  kualitas hasil strategi.

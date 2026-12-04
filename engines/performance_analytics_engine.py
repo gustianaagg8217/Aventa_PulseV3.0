@@ -234,6 +234,55 @@ class PerformanceAnalyticsEngine:
             ).fetchone()
         return int(row["order_count"])
 
+    def consecutive_loss_streak(
+        self, account_login: int, server: str, magic: int, symbol: str,
+        open_position_ids: Iterable[int] = (),
+    ) -> tuple[int, Optional[int]]:
+        active_ids = set()
+        for position_id in open_position_ids:
+            if (isinstance(position_id, bool)
+                    or not isinstance(position_id, int) or position_id <= 0):
+                raise ValueError("ID posisi aktif untuk loss streak tidak valid")
+            active_ids.add(position_id)
+
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT position_id,
+                       SUM(profit + commission + swap + fee) AS net_result,
+                       MAX(CASE WHEN is_close = 1 THEN time_msc ELSE 0 END)
+                           AS closed_at_msc
+                FROM deals
+                WHERE account_login = ? AND server = ? AND magic = ?
+                  AND symbol = ?
+                GROUP BY position_id
+                HAVING MAX(is_close) = 1
+                ORDER BY closed_at_msc DESC, position_id DESC
+                """,
+                (account_login, server, magic, symbol),
+            ).fetchall()
+
+        streak = 0
+        latest_loss_msc = None
+        for row in rows:
+            position_id = row["position_id"]
+            if (isinstance(position_id, bool)
+                    or not isinstance(position_id, int) or position_id <= 0):
+                raise ValueError(
+                    "ID posisi deal penutup tidak tersedia untuk loss streak"
+                )
+            if position_id in active_ids:
+                continue
+            net_result = row["net_result"]
+            if not isinstance(net_result, (int, float)) or not math.isfinite(net_result):
+                raise ValueError("Hasil deal untuk loss streak tidak valid")
+            if net_result >= 0:
+                break
+            streak += 1
+            if latest_loss_msc is None:
+                latest_loss_msc = int(row["closed_at_msc"])
+        return streak, latest_loss_msc
+
     def record_deals(
         self, account_login: int, server: str, magic: int, symbol: str,
         deals: Iterable, entry_values: Set[int], close_values: Set[int],
