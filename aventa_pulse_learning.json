@@ -1,0 +1,22 @@
+{
+  "active_version": "baseline",
+  "versions": {
+    "baseline": {
+      "created_at_msc": 1796405308747,
+      "parameters": {},
+      "source": "baseline"
+    }
+  },
+  "latest": {
+    "version": "baseline",
+    "status": "WARNING",
+    "confidence": 95.0,
+    "reason": "rolling profit negatif; rekomendasi manual meninjau risiko",
+    "recommendation": {
+      "action": "REDUCE_RISK",
+      "parameters": {},
+      "reason": "rolling profit negatif; rekomendasi manual meninjau risiko"
+    },
+    "saved_at_msc": 1796405309419
+  }
+}

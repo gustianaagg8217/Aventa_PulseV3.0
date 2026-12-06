@@ -48,22 +48,35 @@ python aventa_pulse.py
 
 Hentikan mode CLI dengan `Ctrl+C`.
 
-## Membuat installer Windows
+## Rebuild EXE Windows
 
-Bagian ini untuk komputer pengembang/pembuat paket. Siapkan Python, dependensi
-aplikasi, PyInstaller, dan Inno Setup 6 (termasuk `ISCC.exe`):
+Setelah perubahan pada aplikasi V3, rebuild EXE dengan menjalankan perintah
+berikut dari folder proyek:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build_EXE.ps1
+```
+
+Persiapan ini cukup dilakukan sekali di komputer pembuat: Python, dependensi
+aplikasi, dan PyInstaller harus tersedia:
 
 ```powershell
 python -m pip install -r requirements.txt
 python -m pip install pyinstaller
 ```
 
-Setelah Inno Setup 6 tersedia, klik dua kali `Build_EXE.bat`. Hasil yang
-dibagikan kepada pembeli adalah installer
-`dist\AventaPulse_Setup_BuildNNNN_yyyyMMdd_HHmmss.exe`. File EXE aplikasi
-perantara juga dibuat di `dist`, dengan nomor build dan timestamp yang sama.
-Installer menyertakan `BacktestTuner.exe` terpisah untuk menjalankan backtest
-dan pencarian parameter tanpa membuka menu tersebut di GUI utama.
+Script membangun ulang GUI utama dan Backtest Tuner. EXE utama baru diberi nomor
+build dan timestamp, sementara `dist\BacktestTuner.exe` diperbarui setiap kali
+build dijalankan. Hasilnya tersedia di folder `dist`; Inno Setup tidak
+diperlukan untuk langkah rebuild EXE ini.
+
+## Membuat installer Windows
+
+Pembuatan installer adalah langkah opsional setelah EXE berhasil dibangun.
+Siapkan Inno Setup 6 (termasuk `ISCC.exe`), lalu jalankan `Build_EXE.bat`.
+Installer yang dibagikan adalah
+`dist\AventaPulse_Setup_BuildNNNN_yyyyMMdd_HHmmss.exe`, dengan EXE aplikasi dan
+`BacktestTuner.exe` disertakan.
 
 Pembeli cukup menjalankan installer; Python, PyInstaller, dan paket Python
 tidak perlu dipasang di komputer mereka. Aplikasi dipasang untuk pengguna
