@@ -24,6 +24,7 @@ tests/
 *.zip
 *.rar
 *.diff
+*.patch
 *.exe
 prompt critical bug fix.txt
 Prompt Pengembangan v2.txt

@@ -812,10 +812,11 @@ class PerformanceAnalyticsEngine:
                 context["entry_time_msc"] if context is not None
                 else trade["entry_time_msc"]
             )
-            entry_utc = datetime.fromtimestamp(
+            # entry_msc basis waktu SERVER (dari tick.time_msc), bukan UTC.
+            broker_time = datetime.fromtimestamp(
                 entry_msc / 1000.0, timezone.utc
             )
-            broker_time = entry_utc + broker_offset
+            entry_utc = broker_time - broker_offset
             utc_hour = entry_utc.hour
             session = (
                 "Asia (00-08 UTC)" if utc_hour < 8 else

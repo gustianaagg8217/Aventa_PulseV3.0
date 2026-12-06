@@ -180,6 +180,7 @@ class Config:
 
 
 CFG = Config()
+CFG_LOCK = threading.RLock()
 
 # Parameter yang tidak boleh diubah saat bot sedang berjalan
 LOCKED_WHEN_RUNNING = {"symbol", "magic", "terminal_path",
@@ -758,11 +759,75 @@ def in_session(tick) -> bool:
 
 
 def broker_datetime(timestamp=None) -> datetime:
-    utc_time = (
-        datetime.now(timezone.utc) if timestamp is None
-        else datetime.fromtimestamp(timestamp, timezone.utc)
+    """Waktu dinding server broker.
+
+    Timestamp dari MT5 (tick.time, deal.time, dst) SUDAH dalam waktu server
+    (epoch "palsu"), jadi cukup dibaca sebagai UTC tanpa menambah offset lagi.
+    Offset hanya dipakai bila tidak ada timestamp (jam sekarang dari UTC).
+    """
+    if timestamp is not None:
+        return datetime.fromtimestamp(timestamp, timezone.utc)
+    return datetime.now(timezone.utc) + timedelta(
+        hours=CFG.broker_utc_offset_hours
     )
-    return utc_time + timedelta(hours=CFG.broker_utc_offset_hours)
+
+
+class ServerClockOffset:
+    """Estimasi selisih waktu server broker terhadap UTC dari tick live.
+
+    MT5 mengisi tick.time_msc dengan waktu SERVER broker (mis. GMT+2 / GMT+3
+    saat DST), bukan UTC epoch. Membandingkannya langsung dengan time.time()
+    membuat tick tampak "di masa depan" sebesar offset server. Offset dipelajari
+    otomatis (snap ke kelipatan 15 menit) dan baru dikunci setelah beberapa tick
+    BERBEDA konsisten, supaya tick basi (market tutup) tidak salah dianggap offset.
+    """
+
+    SNAP_MS = 15 * 60 * 1000
+    MAX_ABS_MS = 14 * 3600 * 1000
+    RESIDUAL_MS = 5_000          # toleransi latensi tick vs jam lokal
+    CONFIRM_TICKS = 3            # tick berbeda berturut-turut untuk mengunci
+    RELOCK_TICKS = 30            # konfirmasi untuk ganti offset (DST berubah)
+
+    def __init__(self):
+        self.offset_ms = None
+        self._cand = None
+        self._cand_count = 0
+        self._last_tick_msc = None
+
+    def observe(self, tick_msc: int, now_utc_msc: int) -> None:
+        if tick_msc == self._last_tick_msc:
+            return
+        self._last_tick_msc = tick_msc
+        raw = tick_msc - now_utc_msc
+        snapped = round(raw / self.SNAP_MS) * self.SNAP_MS
+        if (abs(snapped) > self.MAX_ABS_MS
+                or abs(raw - snapped) > self.RESIDUAL_MS):
+            self._cand, self._cand_count = None, 0
+            return
+        if snapped == self._cand:
+            self._cand_count += 1
+        else:
+            self._cand, self._cand_count = snapped, 1
+        need = (self.CONFIRM_TICKS if self.offset_ms is None
+                else self.RELOCK_TICKS)
+        if snapped == self.offset_ms:
+            self._cand_count = 0
+        elif self._cand_count >= need:
+            if self.offset_ms is None or self.offset_ms != snapped:
+                log.info(
+                    "Offset waktu server broker terdeteksi: UTC%+.2f jam",
+                    snapped / 3_600_000,
+                )
+            self.offset_ms = snapped
+            self._cand_count = 0
+
+    def to_server_msc(self, now_utc_msc: int) -> int:
+        """UTC epoch ms -> basis waktu server (sebanding dgn tick/deal time_msc)."""
+        return now_utc_msc + (self.offset_ms or 0)
+
+    def offset_hours(self, fallback: float) -> float:
+        """Offset server terdeteksi (jam); fallback ke config bila belum ada."""
+        return fallback if self.offset_ms is None else self.offset_ms / 3_600_000
 
 
 # ======================= EKSEKUSI =======================
@@ -2233,6 +2298,7 @@ class PulseEngine(threading.Thread):
         self._risk_halt_reset_requested = False
         self._consecutive_loss_streak = 0
         self._latest_loss_msc = None
+        self.server_clock = ServerClockOffset()
         self._loss_history_available = False
         self._last_analytics_decision_key = None
         self._last_performance_report_msc = 0
@@ -2367,7 +2433,12 @@ class PulseEngine(threading.Thread):
             account.login, account.server, CFG.magic, CFG.symbol, now_msc
         )
         start = datetime.fromtimestamp(start_msc / 1000.0, timezone.utc)
-        end = datetime.fromtimestamp(now_msc / 1000.0, timezone.utc)
+        # MT5 membaca datetime sebagai waktu server; "sekarang UTC" ketinggalan
+        # sebesar offset server sehingga deal 0-2 jam terakhir tidak terambil.
+        # End dimajukan ke batas offset maksimum (+15 jam) agar aman DST.
+        end = datetime.fromtimestamp(
+            (now_msc + 15 * 3_600_000) / 1000.0, timezone.utc
+        )
         try:
             deals = history_get(start, end)
         except (TypeError, ValueError, ArithmeticError, RuntimeError) as exc:
@@ -2426,7 +2497,8 @@ class PulseEngine(threading.Thread):
                     loss_streak,
                 )
         analytics.save_history_cursor(
-            account.login, account.server, CFG.magic, CFG.symbol, now_msc
+            account.login, account.server, CFG.magic, CFG.symbol,
+            self.server_clock.to_server_msc(now_msc),
         )
         if inserted:
             log.info("Analytics | %d deal MT5 baru disimpan", inserted)
@@ -2441,7 +2513,9 @@ class PulseEngine(threading.Thread):
                 try:
                     report = analytics.performance_report(
                         account.login, account.server, CFG.magic, CFG.symbol,
-                        CFG.broker_utc_offset_hours,
+                        self.server_clock.offset_hours(
+                            CFG.broker_utc_offset_hours
+                        ),
                     )
                     performance_learning = self.coordinator.evaluate_learning(report)
                     self._latest_performance_learning = performance_learning
@@ -2733,9 +2807,10 @@ class PulseEngine(threading.Thread):
             if wall_now - last_history_sync >= history_sync_interval:
                 if self._sync_trade_history(acc, int(wall_now * 1000)):
                     analytics_health = "AKTIF"
-                    utc_day_start = (
-                        datetime.combine(day, datetime.min.time(), timezone.utc)
-                        - timedelta(hours=CFG.broker_utc_offset_hours)
+                    # day = tanggal SERVER; deals.time_msc juga basis server,
+                    # jadi awal hari tidak perlu digeser offset.
+                    utc_day_start = datetime.combine(
+                        day, datetime.min.time(), timezone.utc
                     )
                     history_entry_count = analytics.entry_order_count_since(
                         acc.login, acc.server, CFG.magic, CFG.symbol,
@@ -2873,11 +2948,13 @@ class PulseEngine(threading.Thread):
                     CFG.atr_period,
                     momentum.signal or "NEUTRAL",
                 )
+            _now_utc_msc = int(time.time() * 1000)
+            self.server_clock.observe(tick.time_msc, _now_utc_msc)
             anomaly = self.coordinator.evaluate_anomaly(
                 CFG.symbol,
                 tick,
                 market,
-                now_msc=int(time.time() * 1000),
+                now_msc=self.server_clock.to_server_msc(_now_utc_msc),
                 tick_gap_ms=tick_gap_ms,
             )
             refreshed_info, managed_positions = self._positions_or_reconnect(
@@ -2935,7 +3012,7 @@ class PulseEngine(threading.Thread):
                 self.coordinator.evaluate_consecutive_losses(
                     self._consecutive_loss_streak,
                     self._latest_loss_msc,
-                    int(time.time() * 1000),
+                    self.server_clock.to_server_msc(int(time.time() * 1000)),
                     self._loss_history_available,
                     CFG,
                 )
@@ -3181,17 +3258,16 @@ class PulseEngine(threading.Thread):
                 if last_anomaly_signature is not None:
                     log.info("[ANOMALY] kondisi kembali normal")
                 last_anomaly_signature = None
-            if (anomaly.blocks_entry
-                    and (spread_intelligence.allowed
-                         or not (spread_intelligence.anomaly
-                                 or spread_intelligence.spike))):
+            if anomaly.blocks_entry:
                 blocked.append(anomaly.reason)
             spread_tp_ratio = (
                 spread_intelligence.tp_ratio
                 if math.isfinite(spread_intelligence.tp_ratio)
                 else None
             )
-            if not spread_intelligence.allowed:
+            if (not spread_intelligence.allowed
+                    and not (spread_intelligence.anomaly
+                             or spread_intelligence.spike)):
                 blocked.append(spread_intelligence.reason)
             if side in ("BUY", "SELL") and atr_value is not None:
                 blocked.extend(same_side_entry_blocks(
