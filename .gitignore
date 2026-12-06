@@ -18,6 +18,7 @@ dist/
 .ruff_cache/
 .coverage
 htmlcov/
+tests/
 
 # Archives
 *.zip
@@ -28,6 +29,9 @@ prompt critical bug fix.txt
 Prompt Pengembangan v2.txt
 aventa_pulse.txt
 *.txt
+!requirements.txt
+!requirements-build.txt
+!requirements-dev.txt
 
 # Local application state
 aventa_pulse_config.json
