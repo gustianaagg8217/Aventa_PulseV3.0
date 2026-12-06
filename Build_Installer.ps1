@@ -54,6 +54,26 @@ try {
     if (-not (Test-Path $setupPath)) {
         throw "Compiler selesai tanpa menghasilkan installer yang diharapkan: $setupPath"
     }
+    $signingThumbprint = $env:AVENTA_SIGNING_CERT_SHA1
+    if ($signingThumbprint) {
+        $signTool = Get-Command "signtool.exe" -ErrorAction SilentlyContinue
+        if (-not $signTool) { throw "signtool.exe tidak ditemukan; pasang Windows SDK." }
+        $timestampUrl = if ($env:AVENTA_TIMESTAMP_URL) {
+            $env:AVENTA_TIMESTAMP_URL
+        } else { "http://timestamp.digicert.com" }
+        & $signTool.Source sign /sha1 $signingThumbprint /fd SHA256 `
+            /tr $timestampUrl /td SHA256 $setupPath
+        if ($LASTEXITCODE -ne 0) { throw "Code signing installer gagal." }
+        & $signTool.Source verify /pa $setupPath
+        if ($LASTEXITCODE -ne 0) { throw "Verifikasi tanda tangan installer gagal." }
+    } else {
+        Write-Warning "Installer tidak ditandatangani: AVENTA_SIGNING_CERT_SHA1 tidak diatur."
+    }
+    $installerHash = (Get-FileHash -Path $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    [System.IO.File]::WriteAllText(
+        "$setupPath.sha256", "$installerHash  $(Split-Path -Leaf $setupPath)`n",
+        [System.Text.UTF8Encoding]::new($false)
+    )
 
     Write-Host ""
     Write-Host "Installer berhasil dibuat:"

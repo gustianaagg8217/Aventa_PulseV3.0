@@ -10,12 +10,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Generator, Iterable, Optional, Set
 
+from engines.app_paths import get_app_data_dir
 
 log = logging.getLogger("hft")
 
-DEFAULT_DATABASE = (
-    Path(__file__).resolve().parent.parent / "aventa_pulse_analytics.sqlite3"
-)
+DEFAULT_DATABASE = get_app_data_dir() / "aventa_pulse_analytics.sqlite3"
 
 _DEAL_REASON_LABELS = {
     0: "CLIENT",

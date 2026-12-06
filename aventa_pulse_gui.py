@@ -231,10 +231,6 @@ ENGINE_CARDS = (
     ("exposure", "ENGINE 10 · EXPOSURE INTELLIGENCE"),
     ("execution", "ENGINE 11 · EXECUTION INTELLIGENCE"),
     ("central", "ENGINE 12 · CENTRAL DECISION"),
-    ("mtf", "ENGINE 9 · MULTI-TIMEFRAME"),
-    ("exposure", "ENGINE 10 · EXPOSURE INTELLIGENCE"),
-    ("execution", "ENGINE 11 · EXECUTION INTELLIGENCE"),
-    ("central", "ENGINE 12 · CENTRAL DECISION"),
 )
 
 
@@ -998,13 +994,13 @@ class App(ctk.CTk):
 
     def _open_data_folder(self):
         try:
-            core.APP_DIR.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(core.APP_DIR))
+            core.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(core.DATA_DIR))
         except OSError as exc:
             core.log.exception("Gagal membuka folder data aplikasi")
             messagebox.showerror(
                 "Gagal membuka folder data",
-                f"Folder data tidak dapat dibuka:\n{core.APP_DIR}\n\n{exc}",
+                f"Folder data tidak dapat dibuka:\n{core.DATA_DIR}\n\n{exc}",
                 parent=self,
             )
 
@@ -1350,13 +1346,43 @@ class App(ctk.CTk):
             return
         if not self.apply_settings():
             return
-        if CFG.allow_live_trading and not messagebox.askyesno(
-                "Izin trading akun REAL",
-                "Akun REAL dapat menimbulkan kerugian uang nyata. Bot akan "
-                "mengirim order jika terminal MT5 terhubung ke akun REAL.\n\n"
-                "Pastikan akun, server, simbol, ukuran lot, dan batas risiko "
-                "sudah benar. Tetap lanjutkan?"):
-            return
+        core.LIVE_ACCOUNT_AUTHORIZATION = None
+        if CFG.allow_live_trading and not core.LIVE_TRADING_STARTUP_AUTHORIZED:
+            try:
+                identity = core.inspect_account_identity()
+            except (OSError, RuntimeError) as exc:
+                core.log.exception("Gagal memeriksa identitas akun REAL")
+                messagebox.showerror(
+                    "Tidak dapat memverifikasi akun",
+                    f"Akun dan server tidak dapat diperiksa:\n{exc}",
+                    parent=self,
+                )
+                return
+            if identity["mode"] == "REAL":
+                prompt = (
+                    "Akun REAL dapat menimbulkan kerugian uang nyata.\n\n"
+                    f"Login: {identity['login']}\n"
+                    f"Server: {identity['server']}\n"
+                    f"Symbol: {identity['symbol']}\n\n"
+                    "Bot akan mengirim order ke akun tersebut. Lanjutkan?"
+                )
+                if not messagebox.askyesno(
+                        "Konfirmasi akun REAL", prompt, parent=self):
+                    return
+                try:
+                    core.authorize_live_account(identity)
+                except ValueError as exc:
+                    messagebox.showerror(
+                        "Otorisasi akun ditolak", str(exc), parent=self
+                    )
+                    return
+            elif identity["mode"] != "DEMO":
+                messagebox.showerror(
+                    "Mode akun tidak dikenal",
+                    "Mode akun MT5 tidak dapat diverifikasi. Bot tidak dijalankan.",
+                    parent=self,
+                )
+                return
         self.shared.reset()
         self.price_chart.clear()
         self.equity_chart.clear()
@@ -1775,8 +1801,15 @@ class App(ctk.CTk):
 
 
 def main():
+    options = core.parse_startup_options()
     core.setup_logging()
     core.load_config()
+    build_info = core.get_build_info()
+    core.log.info("Build version=%s commit=%s dirty=%s built_at_utc=%s",
+                  build_info.get("version"), build_info.get("commit"),
+                  build_info.get("dirty", False), build_info.get("built_at_utc"))
+    core.LIVE_TRADING_STARTUP_AUTHORIZED = options.allow_live_trading
+    CFG.allow_live_trading = options.allow_live_trading
     App().mainloop()
 
 

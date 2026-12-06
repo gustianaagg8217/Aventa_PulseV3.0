@@ -7,6 +7,8 @@ import math
 import time
 from typing import Optional
 
+from engines.app_paths import get_app_data_dir
+
 
 @dataclass(frozen=True)
 class LearningSnapshot:
@@ -21,8 +23,7 @@ class PerformanceLearningEngine:
     def __init__(self, state_path: Optional[Path] = None):
         self.state_path = Path(
             state_path or
-            Path(__file__).resolve().parent.parent /
-            "aventa_pulse_learning.json"
+            get_app_data_dir() / "aventa_pulse_learning.json"
         )
         self._versions = {}
         self._active_version = "baseline"

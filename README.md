@@ -9,7 +9,7 @@ AVENTA PULSE adalah aplikasi trading berbasis Python untuk MetaTrader 5. Aplikas
 ## Persyaratan
 
 - Windows
-- Python 3
+- Python 3.11 (versi target untuk dependency dan build yang dipin)
 - MetaTrader 5 desktop terpasang dan akun sudah login
 - MetaTrader 5 Algo Trading aktif
 
@@ -21,8 +21,13 @@ Buka PowerShell di folder proyek, lalu jalankan:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
+
+`requirements.txt` mengunci versi runtime yang diuji pada Windows/Python 3.11.
+Dependensi build terpisah di `requirements-build.txt`; alat lint ada di
+`requirements-dev.txt`. Versi dikunci, tetapi file saat ini belum memakai hash
+pip; gunakan lingkungan release terisolasi dan tinjau perubahan dependensi.
 
 Jika PowerShell menolak aktivasi virtual environment, Anda dapat menjalankan Python dari `.venv\Scripts\python.exe` secara langsung.
 
@@ -57,13 +62,13 @@ berikut dari folder proyek:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build_EXE.ps1
 ```
 
-Persiapan ini cukup dilakukan sekali di komputer pembuat: Python, dependensi
-aplikasi, dan PyInstaller harus tersedia:
+Persiapan di komputer pembuat (Windows/Python 3.11):
 
 ```powershell
-python -m pip install -r requirements.txt
-python -m pip install pyinstaller
+python -m pip install -r requirements-build.txt
 ```
+
+Build menyimpan versi, commit SHA, waktu build, SBOM CycloneDX, dan checksum SHA-256 di `dist`. Jika sertifikat code-signing telah terpasang di certificate store Windows, atur `AVENTA_SIGNING_CERT_SHA1` (thumbprint) sebelum build; tanpa sertifikat, binary tetap unsigned dan script menyatakannya. Jangan simpan private key atau password sertifikat di repository.
 
 Script membangun ulang GUI utama dan Backtest Tuner. EXE utama baru diberi nomor
 build dan timestamp, sementara `dist\BacktestTuner.exe` diperbarui setiap kali
@@ -79,17 +84,22 @@ Installer yang dibagikan adalah
 `BacktestTuner.exe` disertakan.
 
 Pembeli cukup menjalankan installer; Python, PyInstaller, dan paket Python
-tidak perlu dipasang di komputer mereka. Aplikasi dipasang untuk pengguna
-Windows saat ini tanpa hak administrator. Konfigurasi dan data tersimpan di
-`%LOCALAPPDATA%\AventaPulse`. Inno Setup hanya diperlukan di komputer pembuat
-installer, bukan komputer pembeli.
+tidak perlu dipasang di komputer mereka. Aventa Pulse 3.0 dipasang untuk
+pengguna Windows saat ini tanpa hak administrator di
+`%LOCALAPPDATA%\Programs\AventaPulse3.0`, dengan identitas installer dan
+shortcut tersendiri sehingga dapat berdampingan dengan Aventa Pulse 2.0.
+Konfigurasi dan seluruh data runtime 3.0 tersimpan terpisah di
+`%LOCALAPPDATA%\AventaPulse3.0`, baik untuk source maupun EXE. Saat pertama
+kali berjalan, file data dari folder source lama disalin jika target belum
+ada; sumber tidak dihapus atau ditimpa. Inno Setup hanya diperlukan di
+komputer pembuat installer, bukan komputer pembeli.
 
 MetaTrader 5 desktop tetap harus tersedia dan sudah login di komputer pembeli;
 installer ini tidak menyertakan terminal MetaTrader 5.
 
 ## Konfigurasi dan data lokal
 
-Pengaturan aplikasi disimpan di `aventa_pulse_config.json`. Sesuaikan simbol, lokasi terminal MT5, batas posisi, dan parameter risiko sebelum memulai. Aplikasi juga membuat file log dan file data runtime lokal; file-file tersebut tidak disertakan dalam Git.
+Pengaturan Aventa Pulse 3.0 disimpan di `%LOCALAPPDATA%\AventaPulse3.0\aventa_pulse_config.json`. Sesuaikan simbol, lokasi terminal MT5, batas posisi, dan parameter risiko sebelum memulai. Log, analytics, posisi, guard eksekusi, execution journal JSONL, dan learning disimpan di folder data yang sama. Gunakan tombol **Buka Data** untuk membukanya.
 
 Pastikan terminal MT5 yang digunakan sesuai dengan konfigurasi dan memiliki koneksi ke akun yang benar.
 
@@ -131,9 +141,13 @@ Pastikan terminal MT5 yang digunakan sesuai dengan konfigurasi dan memiliki kone
   dilaporkan terpisah sebagai rugi bersih deal tertutup strategi (profit,
   commission, swap, fee) yang difilter menurut akun, magic, symbol, dan hari;
   data deal disimpan di SQLite agar dapat dipulihkan setelah restart.
-- Log startup membedakan `account_info().trade_mode` dari opsi aplikasi
-  `allow_live_trading`; aplikasi tidak mengubah mode akun maupun pengaturan
-  trading secara otomatis.
+- Izin akun REAL tidak disimpan dalam JSON. Secara default GUI meminta
+  konfirmasi per sesi dan menampilkan login, server, serta symbol setelah
+  memeriksa identitas akun aktif. Untuk otomasi, flag proses
+  `--allow-live-trading` (misalnya `python aventa_pulse_gui.py
+  --allow-live-trading`) memberi izin hanya selama proses berjalan; batasi
+  penggunaannya. Build tetap ditujukan untuk akun demo sampai forward-test
+  operasional selesai.
 
 ## Menjalankan tes
 
@@ -142,6 +156,8 @@ Jalankan seluruh tes dari folder proyek:
 ```powershell
 python -m unittest discover -s tests
 ```
+
+GitHub Actions menjalankan tes Windows/Python 3.11, kompilasi, pemeriksaan Ruff, pemindaian dependensi, dan CodeQL pada perubahan. Aktifkan **Secret scanning** dan **Private vulnerability reporting** pada pengaturan keamanan repository GitHub; pengaturan itu tidak dapat diaktifkan dari file lokal.
 
 ## Backtest dan pencarian parameter
 
@@ -209,7 +225,7 @@ konfigurasi saat ini, bukan pengganti simulasi broker atau jaminan aman/profit.
 - Entry scoring adaptif, Hybrid SCALP/TREND, profil exit, spread absolut dan spread terhadap TP.
 - Break-even, trailing, exit waktu/opposite/reversal, close basket profit, dan perlindungan TREND dari basket.
 - Lot tetap/berbasis risiko, limit margin, rugi harian, floating loss, drawdown, jumlah trade, dan persistensi risiko harian.
-- Validasi akun real/demo, guard order ambigu, partial-fill guard, verifikasi close/SL, reconnect MT5, dan histori deal SQLite.
+- Validasi akun real/demo, guard order ambigu, execution journal JSONL untuk request/response order, partial-fill guard, verifikasi close/SL, reconnect MT5, dan histori deal SQLite.
 - Dashboard engine, status entry/risk, posisi, performa, ekspor laporan CSV/JSON,
   delapan status intelligence, alasan keputusan, dan log streaming ke GUI.
 - Backtest training/out-of-sample, filter spread, ATR, dan pencarian parameter.

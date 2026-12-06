@@ -26,7 +26,10 @@ import customtkinter as ctk
 from engines.adaptive_entry_engine import AdaptiveEntryEngine
 from engines.market_intelligence_engine import MarketIntelligenceEngine
 from engines.tick_momentum_engine import TickMomentumEngine
+from engines.app_paths import get_app_data_dir
 
+
+DEFAULT_CONFIG_PATH = get_app_data_dir() / "aventa_pulse_config.json"
 
 MIN_RISK_REWARD = 1.5
 DEFAULT_MIN_MOVE_POINTS = (30.0, 40.0)
@@ -839,7 +842,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--symbol", default="XAUUSD", help="Simbol MT5")
     parser.add_argument("--days", type=int, default=30,
                         help="Jumlah hari histori tick yang diambil")
-    parser.add_argument("--config", type=Path, default=Path("aventa_pulse_config.json"))
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--report", type=Path, default=Path("backtest_results.csv"))
     parser.add_argument("--point", type=float,
                         help="Nilai point symbol, misalnya 0.01")
@@ -1191,7 +1194,7 @@ class BacktestTunerApp(ctk.CTk):
             browse="csv",
         )
         self._entry_row(
-            "Konfigurasi JSON", "config", str(Path(__file__).with_name("aventa_pulse_config.json")),
+            "Konfigurasi JSON", "config", str(DEFAULT_CONFIG_PATH),
             card, border, text, muted, font, 6, browse="json",
         )
         self._entry_row(

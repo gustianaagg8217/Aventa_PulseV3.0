@@ -1,0 +1,33 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install pinned dependencies
+        run: python -m pip install -r requirements-dev.txt
+      - name: Compile Python sources
+        run: python -m compileall -q aventa_pulse.py aventa_pulse_gui.py backtest_tuner.py engines tests
+      - name: Static checks
+        run: python -m ruff check --select E9,F63,F7,F82 aventa_pulse.py aventa_pulse_gui.py backtest_tuner.py engines tests
+      - name: Dependency audit
+        run: |
+          pip-audit -r requirements.txt
+          pip-audit -r requirements-build.txt
+          pip-audit -r requirements-dev.txt
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v

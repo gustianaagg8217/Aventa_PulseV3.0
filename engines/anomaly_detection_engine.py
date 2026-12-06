@@ -54,7 +54,12 @@ class AnomalyDetectionEngine:
             return self._blocked("timestamp pemeriksaan anomaly tidak valid", "ERROR")
         age_ms = now_msc - int(tick.time_msc)
         if age_ms < -1000:
-            return self._blocked("timestamp tick berada di masa depan", "BLOCKED")
+            return self._blocked(
+                "timestamp tick berada di masa depan "
+                f"(tick_time_msc={tick.time_msc}, now_msc={now_msc}, "
+                f"selisih={-age_ms} ms)",
+                "BLOCKED",
+            )
         if age_ms > self.MAX_TICK_AGE_MS:
             return self._blocked(
                 f"tick stale ({age_ms / 1000:.1f} detik)", "BLOCKED"

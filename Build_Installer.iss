@@ -11,16 +11,16 @@
   #define BuildTimestamp "00000000_000000"
 #endif
 
-#define AppExeName "AventaPulse.exe"
+#define AppExeName "AventaPulse3.exe"
 
 [Setup]
-AppId={{748AFB0C-492A-4C65-A7D4-2A4D7B5D9C08}
-AppName=Aventa Pulse
+AppId={{cbc0daa0-7aa7-4d77-9d85-9fbb7d73ce50}
+AppName=Aventa Pulse 3.0
 AppVersion=3.0
 AppPublisher=Aventa
-DefaultDirName={localappdata}\Programs\AventaPulse
-DefaultGroupName=Aventa Pulse
-UninstallDisplayName=Aventa Pulse
+DefaultDirName={localappdata}\Programs\AventaPulse3.0
+DefaultGroupName=Aventa Pulse 3.0
+UninstallDisplayName=Aventa Pulse 3.0
 UninstallDisplayIcon={app}\{#AppExeName}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64os
@@ -40,8 +40,8 @@ Source: "{#BuildExePath}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: i
 Source: "{#BuildTunerExePath}"; DestDir: "{app}"; DestName: "BacktestTuner.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\Aventa Pulse"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\Aventa Pulse"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+Name: "{group}\Aventa Pulse 3.0"; Filename: "{app}\{#AppExeName}"
+Name: "{autodesktop}\Aventa Pulse 3.0"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Description: "Jalankan Aventa Pulse"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\{#AppExeName}"; Description: "Jalankan Aventa Pulse 3.0"; Flags: postinstall nowait skipifsilent

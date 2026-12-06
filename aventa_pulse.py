@@ -24,6 +24,7 @@ import sqlite3
 import sys
 import threading
 import time
+import argparse
 from collections import deque
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
@@ -41,12 +42,25 @@ from engines.intelligent_exit_engine import (
 )
 from engines.risk_management_engine import PositionRisk, StopRisk
 from engines.tick_momentum_engine import TickMomentumEngine
+from engines.app_paths import get_app_data_dir, migrate_legacy_app_data
 
 APP_DIR = Path(__file__).resolve().parent
-CONFIG_FILE = APP_DIR / "aventa_pulse_config.json"
-LOG_FILE = APP_DIR / "aventa_pulse.log"
-POSITION_STATE_FILE = APP_DIR / "aventa_pulse_positions.json"
-EXECUTION_GUARD_FILE = APP_DIR / "aventa_pulse_execution_guard.json"
+DATA_DIR = get_app_data_dir()
+CONFIG_FILE = DATA_DIR / "aventa_pulse_config.json"
+LOG_FILE = DATA_DIR / "aventa_pulse.log"
+POSITION_STATE_FILE = DATA_DIR / "aventa_pulse_positions.json"
+EXECUTION_GUARD_FILE = DATA_DIR / "aventa_pulse_execution_guard.json"
+EXECUTION_JOURNAL_FILE = DATA_DIR / "aventa_pulse_execution_journal.jsonl"
+_EXECUTION_JOURNAL_LOCK = threading.Lock()
+LEGACY_DATA_FILES = (
+    "aventa_pulse_config.json", "aventa_pulse.log",
+    "aventa_pulse_positions.json", "aventa_pulse_execution_guard.json",
+    "aventa_pulse_analytics.sqlite3", "aventa_pulse_analytics.sqlite3-wal",
+    "aventa_pulse_analytics.sqlite3-shm", "aventa_pulse_learning.json",
+)
+_LEGACY_DATA_MIGRATED = False
+LIVE_TRADING_STARTUP_AUTHORIZED = False
+LIVE_ACCOUNT_AUTHORIZATION = None
 EXECUTION_GUARD = None
 _EXECUTION_GUARD_LOADED = False
 SL_MODIFICATION_ATTEMPTS = {}
@@ -57,7 +71,7 @@ SL_MODIFICATION_RETRY_AFTER = SL_MODIFICATION_ATTEMPTS
 @dataclass
 class Config:
     symbol: str = "XAUUSD"
-    magic: int = 20260001
+    magic: int = 202612061143
     comment: str = "Aventa-Pulse"
     terminal_path: str = r"C:\Program Files\XM Global MT5\terminal64.exe"
     preserve_positions_on_start: bool = True
@@ -194,6 +208,15 @@ def _can_reset_temporary_risk_halt(
 
 def load_config(cfg: Config = CFG) -> None:
     """Muat pengaturan dari aventa_pulse_config.json (jika ada)."""
+    global _LEGACY_DATA_MIGRATED
+    if not _LEGACY_DATA_MIGRATED:
+        copied = migrate_legacy_app_data(APP_DIR, DATA_DIR, LEGACY_DATA_FILES)
+        if copied:
+            log.warning(
+                "Data lama disalin ke %s; file sumber tetap dipertahankan: %s",
+                DATA_DIR, ", ".join(path.name for path in copied),
+            )
+        _LEGACY_DATA_MIGRATED = True
     try:
         data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -207,7 +230,7 @@ def load_config(cfg: Config = CFG) -> None:
         return
     candidate = Config(**asdict(cfg))
     for f in fields(cfg):
-        if f.name not in data:
+        if f.name == "allow_live_trading" or f.name not in data:
             continue
         try:
             raw = data[f.name]
@@ -254,11 +277,16 @@ def load_config(cfg: Config = CFG) -> None:
         )
         return
     for f in fields(cfg):
-        setattr(cfg, f.name, getattr(candidate, f.name))
+        if f.name != "allow_live_trading":
+            setattr(cfg, f.name, getattr(candidate, f.name))
+    cfg.allow_live_trading = False
 
 
 def save_config(cfg: Config = CFG) -> None:
-    CONFIG_FILE.write_text(json.dumps(asdict(cfg), indent=2, ensure_ascii=False),
+    CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    values = asdict(cfg)
+    values.pop("allow_live_trading", None)
+    CONFIG_FILE.write_text(json.dumps(values, indent=2, ensure_ascii=False),
                            encoding="utf-8")
     log.info("Pengaturan disimpan ke %s", CONFIG_FILE.name)
 
@@ -283,6 +311,34 @@ def execution_guard_status() -> dict | None:
         }
         log.error("%s; entry tetap diblokir", EXECUTION_GUARD["reason"])
     return EXECUTION_GUARD
+
+
+def _append_execution_journal(
+    request: dict, outcome: str, *, response=None, error: str = "",
+    latency_ms: float | None = None, verification: str = "",
+) -> None:
+    record = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "outcome": outcome,
+        "request": dict(request),
+        "response": None,
+        "error": error,
+        "latency_ms": latency_ms,
+        "verification": verification,
+    }
+    if response is not None:
+        record["response"] = {
+            key: getattr(response, key, None)
+            for key in ("retcode", "order", "deal", "volume", "price", "comment")
+        }
+    try:
+        EXECUTION_JOURNAL_FILE.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, ensure_ascii=False, allow_nan=False)
+        with _EXECUTION_JOURNAL_LOCK:
+            with EXECUTION_JOURNAL_FILE.open("a", encoding="utf-8") as journal:
+                journal.write(line + "\n")
+    except (OSError, TypeError, ValueError):
+        log.exception("Gagal menulis execution journal; order tetap diproses")
 
 
 def _record_uncertain_order(request: dict, reason: str) -> None:
@@ -335,6 +391,7 @@ def setup_logging(console: bool = True) -> None:
         return
     _logging_ready = True
     fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     log.setLevel(logging.INFO)
     log.propagate = False
     handlers = [logging.FileHandler(LOG_FILE, encoding="utf-8"), _QueueHandler()]
@@ -367,6 +424,8 @@ def _default_state() -> dict:
             "entry": "WAITING", "exit": "WAITING",
             "risk": "WAITING", "false_breakout": "WAITING",
             "news": "WAITING", "analytics": "WAITING",
+            "mtf": "WAITING", "exposure": "WAITING",
+            "execution": "WAITING", "central": "WAITING",
         },
         "news_status": "MENUNGGU", "news_detail": "Menunggu data kalender",
         "market_direction": "NEUTRAL", "market_condition": "NO_DATA",
@@ -440,7 +499,83 @@ def _account_mode_allowed(account) -> bool:
     if mode == mt5.ACCOUNT_TRADE_MODE_DEMO:
         return True
     real_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", None)
-    return CFG.allow_live_trading and real_mode is not None and mode == real_mode
+    if (not CFG.allow_live_trading or real_mode is None or mode != real_mode):
+        return False
+    if LIVE_TRADING_STARTUP_AUTHORIZED:
+        return True
+    return LIVE_ACCOUNT_AUTHORIZATION == (
+        getattr(account, "login", None), getattr(account, "server", None), CFG.symbol
+    )
+
+
+def inspect_account_identity() -> dict:
+    """Inspect the connected MT5 account before live-session confirmation."""
+    initialized = (
+        mt5.initialize(path=CFG.terminal_path) if CFG.terminal_path
+        else mt5.initialize()
+    )
+    if not initialized:
+        raise RuntimeError(f"MT5 initialize gagal: {mt5.last_error()}")
+    try:
+        terminal = mt5.terminal_info()
+        if terminal is None or not getattr(terminal, "connected", False):
+            raise RuntimeError("Terminal MT5 belum terhubung ke server broker")
+        account = mt5.account_info()
+        if account is None:
+            raise RuntimeError(f"Data akun MT5 tidak tersedia: {mt5.last_error()}")
+        real_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", None)
+        demo_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", None)
+        mode = ("REAL" if real_mode is not None and account.trade_mode == real_mode else
+                "DEMO" if demo_mode is not None and account.trade_mode == demo_mode
+                else "UNKNOWN")
+        return {
+            "login": getattr(account, "login", None),
+            "server": getattr(account, "server", None),
+            "symbol": CFG.symbol, "mode": mode,
+        }
+    finally:
+        mt5.shutdown()
+
+
+def authorize_live_account(identity: dict) -> None:
+    global LIVE_ACCOUNT_AUTHORIZATION
+    if (not isinstance(identity, dict) or identity.get("mode") != "REAL"
+            or identity.get("login") is None
+            or not isinstance(identity.get("server"), str)
+            or not identity["server"].strip()
+            or identity.get("symbol") != CFG.symbol):
+        raise ValueError("Identitas akun REAL untuk otorisasi tidak valid")
+    LIVE_ACCOUNT_AUTHORIZATION = (
+        identity["login"], identity["server"], identity["symbol"]
+    )
+
+
+def get_build_info() -> dict:
+    info_path = Path(getattr(sys, "_MEIPASS", APP_DIR)) / "build_info.json"
+    try:
+        info = json.loads(info_path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {"version": "3.0", "commit": "source", "built_at_utc": "unknown"}
+    if not isinstance(info, dict):
+        raise ValueError("Metadata build aplikasi tidak valid")
+    return info
+
+
+def parse_startup_options(argv=None):
+    info = get_build_info()
+    commit = info.get("commit", "unknown")
+    if info.get("dirty"):
+        commit = f"{commit}-dirty"
+    version = "{version} ({commit})".format(
+        version=info.get("version", "3.0"), commit=commit,
+    )
+    parser = argparse.ArgumentParser(description="AVENTA PULSE")
+    parser.add_argument("--version", action="version", version=version)
+    parser.add_argument(
+        "--allow-live-trading", action="store_true",
+        help="izinkan akun REAL untuk proses ini saja",
+    )
+    return parser.parse_args(argv)
 
 
 def connect():
@@ -464,14 +599,14 @@ def connect():
     mode_name = ("REAL" if acc.trade_mode == getattr(
         mt5, "ACCOUNT_TRADE_MODE_REAL", None) else "DEMO")
     log.info(
-        "Broker trade_mode=%s app_allow_live_trading=%s",
-        mode_name, CFG.allow_live_trading,
+        "Broker trade_mode=%s app_allow_live_trading=%s startup_live_flag=%s",
+        mode_name, CFG.allow_live_trading, LIVE_TRADING_STARTUP_AUTHORIZED,
     )
     if not _account_mode_allowed(acc):
         mt5.shutdown()
         raise PermissionError(
-            "Mode akun tidak diizinkan. Akun REAL memerlukan opsi "
-            "'Izinkan akun REAL' di pengaturan."
+            "Mode akun tidak diizinkan. Akun REAL memerlukan otorisasi "
+            "eksplisit untuk sesi ini."
         )
     log.info("Terhubung | mode=%s akun=%s server=%s balance=%.2f equity=%.2f",
              mode_name, acc.login, acc.server, acc.balance, acc.equity)
@@ -1316,6 +1451,10 @@ def send(request: dict, reprice_entry=None):
             res = mt5.order_send(request)
         except (TypeError, ValueError, ArithmeticError, RuntimeError, OSError) as exc:
             reason = f"order_send melempar {type(exc).__name__}: {exc}"
+            _append_execution_journal(
+                request, "AMBIGUOUS", error=reason,
+                latency_ms=(time.monotonic() - started) * 1000.0,
+            )
             _record_uncertain_order(request, reason)
             log.exception(
                 "Status order ambigu; request tidak diulang | symbol=%s "
@@ -1324,10 +1463,14 @@ def send(request: dict, reprice_entry=None):
                 request.get("position"),
             )
             return None
-        _note_order_latency(time.monotonic() - started, request)
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        _note_order_latency(elapsed_ms / 1000.0, request)
         if res is None:
             error = mt5.last_error()
             reason = f"order_send mengembalikan None; last_error={error}"
+            _append_execution_journal(
+                request, "AMBIGUOUS", error=reason, latency_ms=elapsed_ms,
+            )
             _record_uncertain_order(request, reason)
             log.error(
                 "Status order ambigu; request tidak diulang | symbol=%s "
@@ -1338,6 +1481,12 @@ def send(request: dict, reprice_entry=None):
             )
             return None
         retcode = getattr(res, "retcode", None)
+        _append_execution_journal(
+            request,
+            "AMBIGUOUS" if retcode is None else _retcode_name(retcode),
+            response=res, latency_ms=elapsed_ms,
+            error="hasil tanpa retcode" if retcode is None else "",
+        )
         if retcode is None:
             reason = "order_send memberikan hasil tanpa retcode"
             _record_uncertain_order(request, reason)
@@ -1707,6 +1856,15 @@ def close_position(p, info, tick, reason: str,
             )
             log.error("PARTIAL CLOSE #%s menghasilkan volume tidak valid", p.ticket)
             return False
+    verified_close = remaining is None or not full_close
+    _append_execution_journal(
+        req, "VERIFIED" if verified_close else "POSITION_REMAINS",
+        response=result,
+        verification=(
+            "position absent" if remaining is None
+            else f"remaining volume={getattr(remaining, 'volume', None)}"
+        ),
+    )
     realized = (
         None if already_closed
         else _realized_deal_profit(getattr(result, "deal", 0))
@@ -1726,7 +1884,7 @@ def close_position(p, info, tick, reason: str,
         getattr(remaining, "volume", 0.0) if remaining is not None else 0.0,
         close_volume,
     )
-    return remaining is None or not full_close
+    return verified_close
 
 
 def close_on_basket_profit(
@@ -1847,18 +2005,26 @@ def modify_sl(p, new_sl: float, info, tick, mode: str = "MANUAL") -> bool:
     try:
         res = mt5.order_send(req)
     except (TypeError, ValueError, ArithmeticError, RuntimeError, OSError) as exc:
-        _record_uncertain_order(req, f"modify SL exception: {type(exc).__name__}: {exc}")
+        reason = f"modify SL exception: {type(exc).__name__}: {exc}"
+        _append_execution_journal(req, "AMBIGUOUS", error=reason)
+        _record_uncertain_order(req, reason)
         log.exception("Status modifikasi SL #%s ambigu", p.ticket)
         return False
 
     if res is None:
         error = mt5.last_error()
-        _record_uncertain_order(req, f"modify SL order_send=None: {error}")
+        reason = f"modify SL order_send=None: {error}"
+        _append_execution_journal(req, "AMBIGUOUS", error=reason)
+        _record_uncertain_order(req, reason)
         log.error("Status modifikasi SL #%s ambigu: %s", p.ticket, error)
         return False
 
     retcode = getattr(res, "retcode", None)
     name = _retcode_name(retcode)
+    _append_execution_journal(
+        req, name, response=res,
+        error="hasil tanpa retcode" if retcode is None else "",
+    )
     if name == "TRADE_RETCODE_POSITION_CLOSED":
         SL_MODIFICATION_ATTEMPTS.pop(p.ticket, None)
         log.info(
@@ -1910,6 +2076,14 @@ def modify_sl(p, new_sl: float, info, tick, mode: str = "MANUAL") -> bool:
         current is not None
         and math.isfinite(current.sl)
         and abs(current.sl - new_sl) <= info.trade_tick_size / 2
+    )
+    _append_execution_journal(
+        req, "VERIFIED" if verified else "POSITION_MISMATCH",
+        response=res,
+        verification=(
+            f"position={p.ticket} actual_sl={getattr(current, 'sl', None)} "
+            f"target_sl={new_sl}"
+        ),
     )
     if verified:
         log.info("SL #%s (%s) terverifikasi -> %.*f",
@@ -3657,8 +3831,16 @@ class PulseEngine(threading.Thread):
 
 # ======================= MODE CLI =======================
 def main() -> None:
+    global LIVE_TRADING_STARTUP_AUTHORIZED
+    options = parse_startup_options()
     setup_logging()
     load_config()
+    build_info = get_build_info()
+    log.info("Build version=%s commit=%s dirty=%s built_at_utc=%s",
+             build_info.get("version"), build_info.get("commit"),
+             build_info.get("dirty", False), build_info.get("built_at_utc"))
+    LIVE_TRADING_STARTUP_AUTHORIZED = options.allow_live_trading
+    CFG.allow_live_trading = options.allow_live_trading
     engine = PulseEngine(SharedState())
     engine.start()
     try:

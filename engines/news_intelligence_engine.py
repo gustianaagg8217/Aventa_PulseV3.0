@@ -179,6 +179,7 @@ class NewsIntelligenceEngine:
         self._status = NEWS_DATA_UNAVAILABLE
         self._detail = "Kalender belum berhasil diperbarui"
         self._refresh_interval_sec = 300.0
+        self._last_success_utc: Optional[datetime] = None
 
     def start(self, enabled: bool, refresh_interval_sec: float) -> None:
         if not enabled:
@@ -197,6 +198,7 @@ class NewsIntelligenceEngine:
         with self._lock:
             self._status = NEWS_DATA_UNAVAILABLE
             self._detail = "Menunggu pembaruan kalender"
+            self._last_success_utc = None
         self._thread = threading.Thread(
             target=self._refresh_loop,
             name="NewsCalendarRefresh",
@@ -225,11 +227,14 @@ class NewsIntelligenceEngine:
             )
             events = parse_calendar_events(payload)
         except (OSError, URLError, ValueError, TypeError) as exc:
-            self._set_unavailable(str(exc) or "permintaan kalender gagal")
+            self._set_unavailable(
+                str(exc) or "permintaan kalender gagal", secret=api_key
+            )
             return False
         with self._lock:
             self._events = events
             self._status = "AKTIF"
+            self._last_success_utc = now
             self._detail = (
                 f"Data kalender tersedia · {len(events)} event berdampak tinggi"
             )
@@ -237,7 +242,9 @@ class NewsIntelligenceEngine:
                  len(events))
         return True
 
-    def _set_unavailable(self, reason: str) -> None:
+    def _set_unavailable(self, reason: str, secret: str = "") -> None:
+        if secret:
+            reason = reason.replace(secret, "[redacted]")
         safe_reason = reason.replace("\n", " ").strip()[:180]
         with self._lock:
             self._status = NEWS_DATA_UNAVAILABLE
@@ -245,9 +252,16 @@ class NewsIntelligenceEngine:
         log.warning("[NEWS] %s: %s", NEWS_DATA_UNAVAILABLE, self._detail)
 
     def _refresh_loop(self) -> None:
+        retry_delay = 5.0
         while not self._stop.is_set():
-            self._refresh_once()
-            if self._stop.wait(self._refresh_interval_sec):
+            if self._refresh_once():
+                retry_delay = self._refresh_interval_sec
+            else:
+                retry_delay = min(
+                    max(5.0, retry_delay * 2.0),
+                    max(5.0, self._refresh_interval_sec),
+                )
+            if self._stop.wait(retry_delay):
                 break
 
     def evaluate(
@@ -269,6 +283,14 @@ class NewsIntelligenceEngine:
             raise ValueError("Offset UTC broker tidak valid")
         with self._lock:
             status, detail, events = self._status, self._detail, self._events
+            last_success_utc = self._last_success_utc
+            refresh_interval_sec = self._refresh_interval_sec
+        if (status == "AKTIF" and (
+                last_success_utc is None
+                or (now_utc.astimezone(timezone.utc) - last_success_utc).total_seconds()
+                > max(60.0, refresh_interval_sec * 2.0))):
+            status = NEWS_DATA_UNAVAILABLE
+            detail = "Data kalender melewati batas kesegaran"
         if status != "AKTIF":
             reason = (
                 f"{NEWS_DATA_UNAVAILABLE}: {detail}"
